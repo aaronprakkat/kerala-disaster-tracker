@@ -1,26 +1,126 @@
 @import "tailwindcss";
 
+/*
+ * Colour tokens are NOT declared here.
+ *
+ * Every colour value lives in src/lib/color-values.ts, which emits the
+ * `:root` block injected by the root layout. That keeps one source of truth
+ * for both CSS and the code that can't read CSS (MapLibre paint properties).
+ * The @theme block below only maps those custom properties onto Tailwind
+ * utilities — add a token there and in color-values.ts, never here.
+ */
 :root {
-  --background: #ffffff;
-  --foreground: #171717;
+  /* Type — two weights only. Nothing in the system uses 600/700. */
+  --font-weight-regular: 400;
+  --font-weight-medium: 500;
+
+  /* App chrome, mapped onto the interface tokens. */
+  --background: var(--surface-page);
+  --foreground: var(--text-primary);
 }
 
 @theme inline {
+  --color-surface-page: var(--surface-page);
+  --color-surface-panel: var(--surface-panel);
+  --color-surface-raised: var(--surface-raised);
+  --color-border: var(--border);
+  --color-border-strong: var(--border-strong);
+  --color-text-primary: var(--text-primary);
+  --color-text-secondary: var(--text-secondary);
+  --color-text-muted: var(--text-muted);
+
+  --color-emphasis-fill: var(--emphasis-fill);
+  --color-emphasis-text: var(--emphasis-text);
+
+  --color-hazard-critical: var(--hazard-critical);
+  --color-hazard-severe: var(--hazard-severe);
+  --color-hazard-watch: var(--hazard-watch);
+  --color-hazard-calm: var(--hazard-calm);
+  --color-route-line: var(--route-line);
+  --color-water: var(--water);
+
   --color-background: var(--background);
   --color-foreground: var(--foreground);
+
   --font-sans: var(--font-geist-sans);
   --font-mono: var(--font-geist-mono);
-}
-
-@media (prefers-color-scheme: dark) {
-  :root {
-    --background: #0a0a0a;
-    --foreground: #ededed;
-  }
 }
 
 body {
   background: var(--background);
   color: var(--foreground);
   font-family: Arial, Helvetica, sans-serif;
+}
+
+/*
+ * MapLibre popups ship a light default skin. Repaint them onto the dark
+ * surface tokens; applied via the Popup's `className="popup-dark"`.
+ */
+.popup-dark .maplibregl-popup-content {
+  background: var(--surface-panel);
+  color: var(--text-primary);
+  border: 1px solid var(--border-strong);
+  border-radius: 0.5rem;
+  box-shadow: 0 8px 24px rgb(0 0 0 / 0.45);
+}
+
+.popup-dark .maplibregl-popup-close-button {
+  color: var(--text-secondary);
+  font-size: 1rem;
+  padding: 0 0.35rem;
+}
+
+.popup-dark .maplibregl-popup-close-button:hover {
+  background: var(--surface-raised);
+  color: var(--text-primary);
+}
+
+/* The tip is a CSS triangle: only the edge facing the content is painted,
+   so each anchor needs its own side recoloured to match the panel. */
+.popup-dark.maplibregl-popup-anchor-bottom .maplibregl-popup-tip,
+.popup-dark.maplibregl-popup-anchor-bottom-left .maplibregl-popup-tip,
+.popup-dark.maplibregl-popup-anchor-bottom-right .maplibregl-popup-tip {
+  border-top-color: var(--border-strong);
+}
+
+.popup-dark.maplibregl-popup-anchor-top .maplibregl-popup-tip,
+.popup-dark.maplibregl-popup-anchor-top-left .maplibregl-popup-tip,
+.popup-dark.maplibregl-popup-anchor-top-right .maplibregl-popup-tip {
+  border-bottom-color: var(--border-strong);
+}
+
+.popup-dark.maplibregl-popup-anchor-left .maplibregl-popup-tip {
+  border-right-color: var(--border-strong);
+}
+
+.popup-dark.maplibregl-popup-anchor-right .maplibregl-popup-tip {
+  border-left-color: var(--border-strong);
+}
+
+/*
+ * Critical-severity (4-5) incident marker pulse. Scale only — no
+ * opacity/box-shadow glow, consistent with the rest of the system's
+ * restraint. Applied to an inner element so it composes with the pin
+ * wrapper's own hover:scale transition instead of fighting it: nested
+ * transforms multiply, so hovering mid-pulse still scales further from
+ * whatever the current pulse frame is, rather than one clobbering the other.
+ */
+@keyframes severity-pulse {
+  0%,
+  100% {
+    transform: scale(1);
+  }
+  50% {
+    transform: scale(1.15);
+  }
+}
+
+.animate-severity-pulse {
+  animation: severity-pulse 1.75s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-severity-pulse {
+    animation: none;
+  }
 }

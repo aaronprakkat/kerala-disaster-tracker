@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import { Geist, Geist_Mono } from "next/font/google";
 import "./globals.css";
+import { themeCssText } from "@/lib/color-values";
 
 const geistSans = Geist({
   variable: "--font-geist-sans",
@@ -27,6 +28,11 @@ export default function RootLayout({
       lang="en"
       className={`${geistSans.variable} ${geistMono.variable} h-full antialiased`}
     >
+      <head>
+        {/* Colour tokens generated from src/lib/color-values.ts — server
+            rendered into the initial HTML, so there's no unstyled flash. */}
+        <style dangerouslySetInnerHTML={{ __html: themeCssText() }} />
+      </head>
       <body className="min-h-full flex flex-col">{children}</body>
     </html>
   );

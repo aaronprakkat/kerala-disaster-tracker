@@ -7,14 +7,20 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint",
-    "db:seed": "tsx db/seed.ts"
+    "db:migrate": "tsx db/migrate.ts",
+    "db:seed": "tsx db/seed.ts",
+    "db:fetch-rivers": "tsx db/fetch-rivers.ts",
+    "db:seed-dams": "tsx db/seed-dams.ts",
+    "db:import-flood-hazard": "tsx db/import-flood-hazard.ts"
   },
   "dependencies": {
     "dotenv": "^17.4.2",
+    "maplibre-gl": "^5.24.0",
     "next": "16.2.12",
     "pg": "^8.22.0",
     "react": "19.2.4",
-    "react-dom": "19.2.4"
+    "react-dom": "19.2.4",
+    "react-map-gl": "^8.1.2"
   },
   "devDependencies": {
     "@tailwindcss/postcss": "^4",

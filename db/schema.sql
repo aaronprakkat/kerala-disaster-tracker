@@ -40,6 +40,79 @@ create index if not exists incidents_location_gix on incidents using gist (locat
 create index if not exists incidents_district_id_idx on incidents (district_id);
 create index if not exists incidents_reported_at_idx on incidents (reported_at desc);
 
+create table if not exists route_cache (
+    id           uuid primary key default gen_random_uuid(),
+    origin_lat   double precision not null,
+    origin_lng   double precision not null,
+    dest_lat     double precision not null,
+    dest_lng     double precision not null,
+    geometry     geometry(LineString, 4326) not null,
+    distance_m   double precision not null,
+    duration_s   double precision not null,
+    fetched_at   timestamptz not null default now()
+);
+
+-- Rounding to ~4 decimal places (~11m precision) lets near-identical repeat
+-- queries hit the cache instead of re-fetching from OSRM.
+create unique index if not exists route_cache_coords_idx on route_cache (
+    round(origin_lat::numeric, 4),
+    round(origin_lng::numeric, 4),
+    round(dest_lat::numeric, 4),
+    round(dest_lng::numeric, 4)
+);
+
+create index if not exists route_cache_geometry_gix on route_cache using gist (geometry);
+
+create table if not exists geocode_cache (
+    place_name  text primary key,
+    lat         double precision not null,
+    lng         double precision not null,
+    cached_at   timestamptz not null default now()
+);
+
+-- Sourced once from Overpass (OSM waterway=river ways) via
+-- db/fetch-rivers.ts, not fetched live by the app.
+create table if not exists rivers (
+    id           uuid primary key default gen_random_uuid(),
+    name         text,
+    geometry     geometry(MultiLineString, 4326) not null,
+    district_id  uuid references districts(id) on delete set null,
+    created_at   timestamptz not null default now()
+);
+
+create index if not exists rivers_geometry_gix on rivers using gist (geometry);
+create index if not exists rivers_district_id_idx on rivers (district_id);
+
+-- Seeded demo data via db/seed-dams.ts (Nominatim-geocoded, not a live feed).
+-- status/status_updated_at exist so a real KSEB feed could update them later
+-- without a schema change; until then every row stays 'normal'.
+create table if not exists dams (
+    id                  uuid primary key default gen_random_uuid(),
+    name                text not null,
+    location            geometry(Point, 4326) not null,
+    district_id         uuid references districts(id) on delete set null,
+    linked_river_name   text,
+    status              text not null default 'normal',
+    status_updated_at   timestamptz not null default now()
+);
+
+create index if not exists dams_location_gix on dams using gist (location);
+create index if not exists dams_district_id_idx on dams (district_id);
+
+-- Sourced once from JRC/Copernicus GloFAS global river flood hazard maps
+-- (100-year return period, reclassified depth), polygonized via GDAL and
+-- trimmed to the real Idukki+Kottayam district shapes — not fetched live.
+-- depth_class: 1 = <1m, 2 = 1-3m, 3 = 3-10m, 4 = >=10m (per source README).
+create table if not exists flood_hazard_zones (
+    id           uuid primary key default gen_random_uuid(),
+    depth_class  integer not null check (depth_class between 1 and 4),
+    geometry     geometry(MultiPolygon, 4326) not null,
+    created_at   timestamptz not null default now()
+);
+
+create index if not exists flood_hazard_zones_geometry_gix on flood_hazard_zones using gist (geometry);
+create index if not exists flood_hazard_zones_depth_class_idx on flood_hazard_zones (depth_class);
+
 -- Keep updated_at fresh on row changes.
 create or replace function set_updated_at()
 returns trigger as $$

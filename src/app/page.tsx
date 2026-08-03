@@ -1,65 +1,577 @@
-import Image from "next/image";
+"use client";
+
+import { useEffect, useMemo, useState } from "react";
+import Map, { Marker, Popup, Source, Layer } from "react-map-gl/maplibre";
+import "maplibre-gl/dist/maplibre-gl.css";
+import type { ExpressionSpecification } from "@maplibre/maplibre-gl-style-spec";
+import { type PlaceValue } from "@/components/PlaceAutocomplete";
+import EmergencyContacts from "@/components/EmergencyContacts";
+import {
+  ROUTE_LINE,
+  HAZARD_CRITICAL,
+  HAZARD_SEVERE,
+  HAZARD_WATCH,
+  HAZARD_CALM,
+  WATER,
+} from "@/lib/color-values";
+import MapPanel, { type FilterState } from "@/components/MapPanel";
+import IncidentPin from "@/components/IncidentPin";
+import DamMarker from "@/components/DamMarker";
+import {
+  type Incident,
+  relativeTime,
+  severityLabel,
+  typeLabel,
+} from "@/lib/incidents";
+import { defaultLayerVisibility, type LayerId, type LayerVisibility } from "@/lib/layers";
+import { normalizeRiverName } from "@/lib/river-names";
+
+interface District {
+  name: string;
+  current_alert_level: string;
+  boundary: GeoJSON.Geometry;
+}
+
+interface River {
+  id: string;
+  name: string | null;
+  geometry: GeoJSON.Geometry;
+}
+
+interface Dam {
+  id: string;
+  name: string;
+  lat: number;
+  lng: number;
+  linked_river_name: string | null;
+  status: string;
+  status_updated_at: string;
+}
+
+interface FloodHazardZone {
+  id: string;
+  depth_class: number;
+  geometry: GeoJSON.Geometry;
+}
+
+// alert_level enum values -> the hazard token for that level.
+const ALERT_LEVEL_COLOR_EXPRESSION: ExpressionSpecification = [
+  "match",
+  ["get", "current_alert_level"],
+  "red",
+  HAZARD_CRITICAL,
+  "orange",
+  HAZARD_SEVERE,
+  "yellow",
+  HAZARD_WATCH,
+  "green",
+  HAZARD_CALM,
+  HAZARD_CALM,
+];
+
+// depth_class 1 = <1m, 2 = 1-3m; 3 and 4 (3-10m, >=10m) share a colour —
+// class 4 is known to include modelling/DEM artifacts (per the source
+// README), so we're not confident distinguishing it from class 3 visually.
+const DEPTH_CLASS_COLOR_EXPRESSION: ExpressionSpecification = [
+  "match",
+  ["get", "depth_class"],
+  1,
+  HAZARD_WATCH,
+  2,
+  HAZARD_SEVERE,
+  3,
+  HAZARD_CRITICAL,
+  4,
+  HAZARD_CRITICAL,
+  HAZARD_CRITICAL,
+];
+
+interface FloodedCrossings {
+  depth_classes: number[];
+  total_crossing_meters: number;
+  geometry: GeoJSON.Geometry;
+}
+
+interface RouteCheckResponse {
+  route: { type: "LineString"; coordinates: [number, number][] };
+  distance_m: number;
+  duration_s: number;
+  flagged_incidents: Incident[];
+  flooded_crossings: FloodedCrossings | null;
+}
+
+interface RouteCheckErrorResponse {
+  error: string;
+  message: string;
+}
+
+const RETRY_ATTEMPTS = 1;
+
+const DISTRICT_FILL_OPACITY = 0.18;
+const DISTRICT_OUTLINE_OPACITY = 0.7;
+const RIVER_LINE_OPACITY = 0.8;
+// Matches the district shading's restraint, not the flatter flood-plain
+// binary layer — this has graded severity worth showing through the
+// combination of colour (per depth_class) and this shared opacity.
+const FLOOD_HAZARD_FILL_OPACITY = 0.18;
+// How long a layer takes to fade in/out when its toggle flips. MapLibre's
+// `visibility` layout property cannot itself be animated — toggling it is an
+// instant, binary cut regardless of any paint-opacity transition duration
+// (confirmed empirically: even a 3s transition still snapped in a single
+// frame), so the fade is driven purely by each layer's own opacity paint
+// property via its paint transition, with `layout.visibility` never touched.
+const LAYER_FADE_MS = 200;
+
+// A "hidden" layer sits at this opacity factor, not exactly 0. MapLibre only
+// tessellates a layer's tile geometry once it's asked to render at a
+// non-zero opacity; a layer that's been sitting at true 0 has never been
+// tessellated, so its first-ever fade-in has nothing to interpolate through
+// while tessellation happens and the opacity transition completes with
+// nothing visibly drawn yet — it just pops in once the geometry is finally
+// ready (confirmed empirically: the very first toggle-on after page load
+// snapped instantly even with paint-opacity transitions configured; the
+// second toggle-on, with tiles already tessellated from the first, faded
+// smoothly). Sitting at this epsilon instead keeps the layer continuously
+// tessellated in the background — imperceptible against a dark map, but
+// enough that every real toggle, including the first, has something to
+// transition from.
+const HIDDEN_OPACITY_FACTOR = 0.001;
+
+function initialOpacityFactors(): Record<LayerId, number> {
+  const visibility = defaultLayerVisibility();
+  return Object.fromEntries(
+    Object.entries(visibility).map(([id, visible]) => [id, visible ? 1 : HIDDEN_OPACITY_FACTOR])
+  ) as Record<LayerId, number>;
+}
 
 export default function Home() {
+  const [incidents, setIncidents] = useState<Incident[]>([]);
+  const [availableTypes, setAvailableTypes] = useState<string[]>([]);
+  const [districts, setDistricts] = useState<District[]>([]);
+  const [rivers, setRivers] = useState<River[]>([]);
+  const [dams, setDams] = useState<Dam[]>([]);
+  const [floodHazardZones, setFloodHazardZones] = useState<FloodHazardZone[]>([]);
+  const [selectedDam, setSelectedDam] = useState<Dam | null>(null);
+  const [filters, setFilters] = useState<FilterState>({ types: [], minSeverity: 1 });
+  const [layerVisibility, setLayerVisibility] = useState<LayerVisibility>(defaultLayerVisibility());
+  // Opacity factor only — no separate layout-visibility state. An earlier
+  // version also flipped `layout.visibility` to "none" once fully faded out
+  // (as an optimization to stop the layer being computed while hidden), but
+  // that broke the fade-IN direction: a layer's tiles only accumulate the
+  // paint history a transition interpolates from while it's continuously
+  // rendered, so a layer just switched from "none" to "visible" has no
+  // prior state to fade from and the opacity change snaps instantly
+  // (confirmed empirically — this held even with two nested
+  // requestAnimationFrame calls, ruling out a timing race). Paying the
+  // small cost of always keeping these layers in the render pipeline is
+  // what actually makes both directions animate.
+  const [layerOpacityFactor, setLayerOpacityFactor] = useState<Record<LayerId, number>>(
+    initialOpacityFactors()
+  );
+
+  function handleLayerVisibilityChange(id: LayerId, visible: boolean) {
+    setLayerVisibility((v) => ({ ...v, [id]: visible }));
+    setLayerOpacityFactor((v) => ({ ...v, [id]: visible ? 1 : HIDDEN_OPACITY_FACTOR }));
+  }
+  const [selected, setSelected] = useState<Incident | null>(null);
+
+  const [origin, setOrigin] = useState<PlaceValue>({ name: "", lat: null, lng: null });
+  const [destination, setDestination] = useState<PlaceValue>({ name: "", lat: null, lng: null });
+  const [loading, setLoading] = useState(false);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [routeResult, setRouteResult] = useState<RouteCheckResponse | null>(null);
+
+  useEffect(() => {
+    fetch("/api/incidents")
+      .then((res) => res.json())
+      .then((data: { incidents: Incident[]; types: string[] }) => {
+        setIncidents(data.incidents);
+        setAvailableTypes(data.types);
+        // Start with every type enabled so nothing is hidden by default.
+        setFilters((f) => ({ ...f, types: data.types }));
+      })
+      .catch((err) => console.error("Failed to load incidents", err));
+
+    // Only districts with real boundary data come back from this endpoint —
+    // nothing here is fabricated for districts that lack a shape.
+    fetch("/api/districts")
+      .then((res) => res.json())
+      .then(setDistricts)
+      .catch((err) => console.error("Failed to load districts", err));
+
+    fetch("/api/rivers")
+      .then((res) => res.json())
+      .then(setRivers)
+      .catch((err) => console.error("Failed to load rivers", err));
+
+    fetch("/api/dams")
+      .then((res) => res.json())
+      .then(setDams)
+      .catch((err) => console.error("Failed to load dams", err));
+
+    // JRC/Copernicus GloFAS 100-yr flood hazard, polygonized + trimmed to
+    // the real district shapes once via db/import-flood-hazard.ts — not a
+    // live feed.
+    fetch("/api/flood-hazard-zones")
+      .then((res) => res.json())
+      .then(setFloodHazardZones)
+      .catch((err) => console.error("Failed to load flood hazard zones", err));
+  }, []);
+
+  async function requestRoute(): Promise<RouteCheckResponse | RouteCheckErrorResponse> {
+    const res = await fetch("/api/route-check", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ origin, destination }),
+    });
+    return res.json();
+  }
+
+  async function handleCheckRoute() {
+    if (!origin.name || !destination.name) return;
+
+    setLoading(true);
+    setErrorMessage(null);
+    setRouteResult(null);
+
+    let attempt = 0;
+    while (attempt <= RETRY_ATTEMPTS) {
+      try {
+        const data = await requestRoute();
+        if ("error" in data) {
+          if (data.error === "timeout" && attempt < RETRY_ATTEMPTS) {
+            setErrorMessage(data.message);
+            attempt += 1;
+            continue;
+          }
+          setErrorMessage(
+            attempt >= RETRY_ATTEMPTS
+              ? "Route check failed after retrying. Please try again later."
+              : data.message
+          );
+          setLoading(false);
+          return;
+        }
+
+        setRouteResult(data);
+        setErrorMessage(null);
+        setLoading(false);
+        return;
+      } catch {
+        setErrorMessage("Route check failed after retrying. Please try again later.");
+        setLoading(false);
+        return;
+      }
+    }
+  }
+
+  const flaggedIds = new Set(routeResult?.flagged_incidents.map((i) => i.id) ?? []);
+
+  const districtsGeoJSON = useMemo(
+    (): GeoJSON.FeatureCollection => ({
+      type: "FeatureCollection",
+      features: districts.map((d) => ({
+        type: "Feature",
+        properties: { current_alert_level: d.current_alert_level },
+        geometry: d.boundary,
+      })),
+    }),
+    [districts]
+  );
+
+  const riversGeoJSON = useMemo(
+    (): GeoJSON.FeatureCollection => ({
+      type: "FeatureCollection",
+      features: rivers.map((r) => ({
+        type: "Feature",
+        properties: { name: r.name },
+        geometry: r.geometry,
+      })),
+    }),
+    [rivers]
+  );
+
+  const floodHazardGeoJSON = useMemo(
+    (): GeoJSON.FeatureCollection => ({
+      type: "FeatureCollection",
+      features: floodHazardZones.map((z) => ({
+        type: "Feature",
+        properties: { depth_class: z.depth_class },
+        geometry: z.geometry,
+      })),
+    }),
+    [floodHazardZones]
+  );
+
+  // The whole named river a selected dam sits on — not a computed
+  // downstream segment, which is why the popup calls this "Linked river"
+  // rather than something more precise-sounding like "Downstream zone".
+  const linkedRiver = useMemo(() => {
+    if (!selectedDam?.linked_river_name) return null;
+    const target = normalizeRiverName(selectedDam.linked_river_name);
+    return rivers.find((r) => r.name && normalizeRiverName(r.name) === target) ?? null;
+  }, [selectedDam, rivers]);
+
+  const visibleIncidents = useMemo(
+    () =>
+      incidents.filter(
+        (i) => filters.types.includes(i.type) && i.severity >= filters.minSeverity
+      ),
+    [incidents, filters]
+  );
+
+  // Don't leave a popup open for a marker the filters just hid.
+  const selectedVisible =
+    selected && visibleIncidents.some((i) => i.id === selected.id) ? selected : null;
+
   return (
-    <div className="flex flex-col flex-1 items-center justify-center bg-zinc-50 font-sans dark:bg-black">
-      <main className="flex flex-1 w-full max-w-3xl flex-col items-center justify-between py-32 px-16 bg-white dark:bg-black sm:items-start">
-        <Image
-          className="dark:invert"
-          src="/next.svg"
-          alt="Next.js logo"
-          width={100}
-          height={20}
-          priority
-        />
-        <div className="flex flex-col items-center gap-6 text-center sm:items-start sm:text-left">
-          <h1 className="max-w-xs text-3xl font-semibold leading-10 tracking-tight text-black dark:text-zinc-50">
-            To get started, edit the page.tsx file.
-          </h1>
-          <p className="max-w-md text-lg leading-8 text-zinc-600 dark:text-zinc-400">
-            Looking for a starting point or more instructions? Head over to{" "}
-            <a
-              href="https://vercel.com/templates?framework=next.js&utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-              className="font-medium text-zinc-950 dark:text-zinc-50"
-            >
-              Templates
-            </a>{" "}
-            or the{" "}
-            <a
-              href="https://nextjs.org/learn?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-              className="font-medium text-zinc-950 dark:text-zinc-50"
-            >
-              Learning
-            </a>{" "}
-            center.
-          </p>
-        </div>
-        <div className="flex flex-col gap-4 text-base font-medium sm:flex-row">
-          <a
-            className="flex h-12 w-full items-center justify-center gap-2 rounded-full bg-foreground px-5 text-background transition-colors hover:bg-[#383838] dark:hover:bg-[#ccc] md:w-[158px]"
-            href="https://vercel.com/new?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            <Image
-              className="dark:invert"
-              src="/vercel.svg"
-              alt="Vercel logomark"
-              width={16}
-              height={16}
+    <div className="relative flex-1 h-screen">
+      <MapPanel
+        origin={origin}
+        onOriginChange={setOrigin}
+        destination={destination}
+        onDestinationChange={setDestination}
+        loading={loading}
+        errorMessage={errorMessage}
+        routeResult={routeResult}
+        onCheckRoute={handleCheckRoute}
+        availableTypes={availableTypes}
+        filters={filters}
+        onFiltersChange={setFilters}
+        shownCount={visibleIncidents.length}
+        totalCount={incidents.length}
+        layerVisibility={layerVisibility}
+        onLayerVisibilityChange={handleLayerVisibilityChange}
+      />
+
+      <Map
+        initialViewState={{ longitude: 76.5, latitude: 9.9, zoom: 8 }}
+        style={{ position: "absolute", inset: 0 }}
+        mapStyle="https://tiles.openfreemap.org/styles/dark"
+      >
+        {districts.length > 0 && (
+          <Source id="districts" type="geojson" data={districtsGeoJSON}>
+            {/* Ambient background context — kept low-opacity and added before
+                the route layer so it never competes with the route line or
+                the incident pins (which, as DOM markers, are always above
+                the canvas regardless of GL layer order). */}
+            <Layer
+              id="district-fill"
+              type="fill"
+              paint={{
+                "fill-color": ALERT_LEVEL_COLOR_EXPRESSION,
+                "fill-opacity": DISTRICT_FILL_OPACITY * layerOpacityFactor.districtAlerts,
+                "fill-opacity-transition": { duration: LAYER_FADE_MS },
+              }}
             />
-            Deploy Now
-          </a>
-          <a
-            className="flex h-12 w-full items-center justify-center rounded-full border border-solid border-black/[.08] px-5 transition-colors hover:border-transparent hover:bg-black/[.04] dark:border-white/[.145] dark:hover:bg-[#1a1a1a] md:w-[158px]"
-            href="https://nextjs.org/docs?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-            target="_blank"
-            rel="noopener noreferrer"
+            <Layer
+              id="district-outline"
+              type="line"
+              paint={{
+                "line-color": ALERT_LEVEL_COLOR_EXPRESSION,
+                "line-width": 1,
+                "line-opacity": DISTRICT_OUTLINE_OPACITY * layerOpacityFactor.districtAlerts,
+                "line-opacity-transition": { duration: LAYER_FADE_MS },
+              }}
+            />
+          </Source>
+        )}
+
+        {floodHazardZones.length > 0 && (
+          <Source id="flood-hazard" type="geojson" data={floodHazardGeoJSON}>
+            {/* JRC/Copernicus GloFAS 100-yr flood hazard. Graded severity by
+                depth_class, so opacity matches the district shading's
+                restraint rather than the flatter flood-plain binary layer. */}
+            <Layer
+              id="flood-hazard-fill"
+              type="fill"
+              paint={{
+                "fill-color": DEPTH_CLASS_COLOR_EXPRESSION,
+                "fill-opacity": FLOOD_HAZARD_FILL_OPACITY * layerOpacityFactor.floodHazard,
+                "fill-opacity-transition": { duration: LAYER_FADE_MS },
+              }}
+            />
+          </Source>
+        )}
+
+        {rivers.length > 0 && (
+          <Source id="rivers" type="geojson" data={riversGeoJSON}>
+            {/* Informational geography only — no water-level data behind it
+                yet, so this uses the muted, desaturated --water token rather
+                than a hazard colour. Distinct enough from the base map's own
+                road lines to read as rivers, but still subordinate to the
+                hazard markers and route line, which stay the visual focus. */}
+            <Layer
+              id="river-line"
+              type="line"
+              paint={{
+                "line-color": WATER,
+                "line-width": 2,
+                "line-opacity": RIVER_LINE_OPACITY * layerOpacityFactor.rivers,
+                "line-opacity-transition": { duration: LAYER_FADE_MS },
+              }}
+            />
+          </Source>
+        )}
+
+        {linkedRiver && (
+          <Source
+            id="linked-river-highlight"
+            type="geojson"
+            data={{ type: "Feature", properties: {}, geometry: linkedRiver.geometry }}
           >
-            Documentation
-          </a>
-        </div>
-      </main>
+            {/* Unconditional on the ambient Rivers toggle — clicking a dam
+                should show its linked river even if that layer is off. */}
+            <Layer
+              id="linked-river-highlight-line"
+              type="line"
+              paint={{ "line-color": WATER, "line-width": 5, "line-opacity": 1 }}
+            />
+          </Source>
+        )}
+
+        {routeResult && (
+          <Source
+            id="route"
+            type="geojson"
+            data={{ type: "Feature", properties: {}, geometry: routeResult.route }}
+          >
+            <Layer
+              id="route-line"
+              type="line"
+              paint={{ "line-color": ROUTE_LINE, "line-width": 4 }}
+            />
+          </Source>
+        )}
+
+        {routeResult?.flooded_crossings && (
+          <Source
+            id="flooded-crossing"
+            type="geojson"
+            data={{
+              type: "Feature",
+              properties: {},
+              geometry: routeResult.flooded_crossings.geometry,
+            }}
+          >
+            {/* Added after route-line, so it renders on top — the flooded
+                stretch reads as a distinct, thicker, hazard-coloured
+                overlay rather than a colour swap of the whole route. */}
+            <Layer
+              id="flooded-crossing-line"
+              type="line"
+              paint={{ "line-color": HAZARD_CRITICAL, "line-width": 7, "line-opacity": 0.9 }}
+            />
+          </Source>
+        )}
+
+        {incidents.map((incident) => {
+          const isVisible =
+            filters.types.includes(incident.type) && incident.severity >= filters.minSeverity;
+          return (
+            <Marker
+              key={incident.id}
+              longitude={incident.lng}
+              latitude={incident.lat}
+              anchor="bottom"
+              onClick={(e) => {
+                if (!isVisible) return;
+                e.originalEvent.stopPropagation();
+                setSelected(incident);
+              }}
+            >
+              {/* Kept mounted and faded via opacity, rather than added/removed
+                  from the DOM, so filtering animates instead of snapping. */}
+              <div
+                className={`transition-opacity duration-200 ease-in-out ${
+                  isVisible ? "opacity-100" : "pointer-events-none opacity-0"
+                }`}
+              >
+                <IncidentPin severity={incident.severity} flagged={flaggedIds.has(incident.id)} />
+              </div>
+            </Marker>
+          );
+        })}
+
+        {selectedVisible && (
+          <Popup
+            longitude={selectedVisible.lng}
+            latitude={selectedVisible.lat}
+            onClose={() => setSelected(null)}
+            closeButton={true}
+            closeOnClick={true}
+            anchor="bottom"
+            className="popup-dark"
+          >
+            <div className="text-text-primary">
+              <div className="font-medium">{typeLabel(selectedVisible.type)}</div>
+              <div>
+                Severity: {selectedVisible.severity} ({severityLabel(selectedVisible.severity)})
+              </div>
+              <div className="text-text-secondary">
+                Reported {relativeTime(selectedVisible.reported_at)}
+              </div>
+              {selectedVisible.description && (
+                <div className="mt-1">{selectedVisible.description}</div>
+              )}
+            </div>
+          </Popup>
+        )}
+
+        {dams.map((dam) => (
+          <Marker
+            key={dam.id}
+            longitude={dam.lng}
+            latitude={dam.lat}
+            anchor="center"
+            onClick={(e) => {
+              e.originalEvent.stopPropagation();
+              setSelectedDam(dam);
+            }}
+          >
+            <div
+              className={`transition-opacity duration-200 ease-in-out ${
+                layerVisibility.dams ? "opacity-100" : "pointer-events-none opacity-0"
+              }`}
+            >
+              <DamMarker highlighted={selectedDam?.id === dam.id} />
+            </div>
+          </Marker>
+        ))}
+
+        {selectedDam && layerVisibility.dams && (
+          <Popup
+            longitude={selectedDam.lng}
+            latitude={selectedDam.lat}
+            onClose={() => setSelectedDam(null)}
+            closeButton={true}
+            closeOnClick={true}
+            anchor="bottom"
+            className="popup-dark"
+          >
+            <div className="text-text-primary">
+              <div className="font-medium">{selectedDam.name}</div>
+              <div>
+                Status: <span className="capitalize">{selectedDam.status}</span>
+              </div>
+              <div className="text-text-secondary">
+                Seeded demo data — not a live KSEB feed
+              </div>
+              <div className="mt-1">
+                {linkedRiver ? (
+                  <>Linked river: {linkedRiver.name}</>
+                ) : (
+                  <span className="text-hazard-critical">
+                    No matching river found for &quot;{selectedDam.linked_river_name}&quot;
+                  </span>
+                )}
+              </div>
+            </div>
+          </Popup>
+        )}
+      </Map>
+
+      <EmergencyContacts />
     </div>
   );
 }
