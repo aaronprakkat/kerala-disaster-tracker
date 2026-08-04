@@ -1,11 +1,30 @@
 import { NextRequest, NextResponse } from "next/server";
-import { pool } from "@/lib/db";
+import type { QueryResultRow } from "pg";
+import { connectTimed } from "@/lib/db";
 
 // Same distance-query pattern as route-check's incident flagging, just
 // centred on a point instead of buffered along a route line.
 const NEAREST_INCIDENT_RADIUS_METERS = 5000;
 const NEAREST_INCIDENT_LIMIT = 3;
 const NEAREST_RIVER_RADIUS_METERS = 2000;
+
+// The 4 checks below run concurrently, each on its own checked-out client,
+// so this times connect acquisition under real concurrent pool pressure
+// rather than a single serialized connect.
+async function timedQuery<T extends QueryResultRow>(
+  label: string,
+  text: string,
+  params: unknown[]
+): Promise<T[]> {
+  const { client, connectMs } = await connectTimed();
+  try {
+    const result = await client.query<T>(text, params);
+    console.log("[timing] point-check", JSON.stringify({ query: label, pg_connect_ms: connectMs }));
+    return result.rows;
+  } finally {
+    client.release();
+  }
+}
 
 export async function POST(request: NextRequest) {
   const body = (await request.json()) as { lat?: number; lng?: number };
@@ -20,22 +39,25 @@ export async function POST(request: NextRequest) {
 
   const point = "ST_SetSRID(ST_MakePoint($2, $1), 4326)"; // (lng, lat) — PostGIS is (x, y)
 
-  const [districtResult, floodResult, incidentsResult, riverResult] = await Promise.all([
-    pool.query(
+  const [districtRows, floodRows, incidentRows, riverRows] = await Promise.all([
+    timedQuery(
+      "district",
       `select name, current_alert_level
        from districts
        where boundary is not null and ST_Contains(boundary, ${point})
        limit 1`,
       [lat, lng]
     ),
-    pool.query(
+    timedQuery(
+      "flood_hazard",
       `select depth_class
        from flood_hazard_zones
        where ST_Contains(geometry, ${point})
        limit 1`,
       [lat, lng]
     ),
-    pool.query(
+    timedQuery(
+      "nearest_incidents",
       `select
          id,
          type,
@@ -50,7 +72,8 @@ export async function POST(request: NextRequest) {
        limit $4`,
       [lat, lng, NEAREST_INCIDENT_RADIUS_METERS, NEAREST_INCIDENT_LIMIT]
     ),
-    pool.query(
+    timedQuery(
+      "nearest_river",
       `select name, ST_Distance(geometry::geography, ${point}::geography) as distance_m
        from rivers
        where name is not null and ST_DWithin(geometry::geography, ${point}::geography, $3)
@@ -61,14 +84,14 @@ export async function POST(request: NextRequest) {
   ]);
 
   return NextResponse.json({
-    district: districtResult.rows[0] ?? null,
-    flood_hazard: floodResult.rows[0] ? { depth_class: floodResult.rows[0].depth_class } : null,
-    nearest_incidents: incidentsResult.rows.map((r) => ({
+    district: districtRows[0] ?? null,
+    flood_hazard: floodRows[0] ? { depth_class: floodRows[0].depth_class } : null,
+    nearest_incidents: incidentRows.map((r) => ({
       ...r,
       distance_m: Number(r.distance_m),
     })),
-    nearest_river: riverResult.rows[0]
-      ? { name: riverResult.rows[0].name, distance_m: Number(riverResult.rows[0].distance_m) }
+    nearest_river: riverRows[0]
+      ? { name: riverRows[0].name, distance_m: Number(riverRows[0].distance_m) }
       : null,
   });
 }

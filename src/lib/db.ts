@@ -1,5 +1,5 @@
 import "dotenv/config";
-import { Pool } from "pg";
+import { Pool, type PoolClient } from "pg";
 
 /**
  * Shared connection pool, created once per server process and reused across
@@ -28,4 +28,16 @@ declare global {
 export const pool = globalThis.__pgPool ?? createPool();
 if (process.env.NODE_ENV !== "production") {
   globalThis.__pgPool = pool;
+}
+
+/**
+ * Checks out a client and reports how long that took, separate from
+ * whatever query the caller runs on it — the number we actually care about
+ * when verifying the pool is being reused across warm serverless
+ * invocations rather than opening a fresh Neon connection every time.
+ */
+export async function connectTimed(): Promise<{ client: PoolClient; connectMs: number }> {
+  const start = Date.now();
+  const client = await pool.connect();
+  return { client, connectMs: Date.now() - start };
 }
