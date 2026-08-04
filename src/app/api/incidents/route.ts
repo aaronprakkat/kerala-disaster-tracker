@@ -13,7 +13,11 @@ export async function GET() {
          description,
          reported_at,
          ST_Y(location) as lat,
-         ST_X(location) as lng
+         ST_X(location) as lng,
+         source_type,
+         status,
+         confirmed_at,
+         source_url
        from incidents
        order by reported_at desc`
     );

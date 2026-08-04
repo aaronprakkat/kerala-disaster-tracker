@@ -22,6 +22,7 @@ import {
   type Incident,
   relativeTime,
   severityLabel,
+  sourceTypeLabel,
   typeLabel,
 } from "@/lib/incidents";
 import { defaultLayerVisibility, type LayerId, type LayerVisibility } from "@/lib/layers";
@@ -549,6 +550,29 @@ export default function Home() {
               {selectedVisible.description && (
                 <div className="mt-1">{selectedVisible.description}</div>
               )}
+              <div className="mt-1 text-text-secondary">
+                Source: {sourceTypeLabel(selectedVisible.source_type)}
+                {selectedVisible.source_url && (
+                  <>
+                    {" — "}
+                    <a
+                      href={selectedVisible.source_url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="underline hover:text-text-primary"
+                    >
+                      view source
+                    </a>
+                  </>
+                )}
+              </div>
+              <div className="text-text-secondary">
+                {selectedVisible.status === "confirmed"
+                  ? selectedVisible.confirmed_at
+                    ? `Confirmed ${relativeTime(selectedVisible.confirmed_at)}`
+                    : "Confirmed"
+                  : "Unconfirmed — not independently verified"}
+              </div>
             </div>
           </Popup>
         )}

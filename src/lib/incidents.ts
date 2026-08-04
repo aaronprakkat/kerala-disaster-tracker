@@ -6,6 +6,10 @@ export interface Incident {
   reported_at: string;
   lat: number;
   lng: number;
+  source_type: string;
+  status: string;
+  confirmed_at: string | null;
+  source_url: string | null;
 }
 
 /**
@@ -32,9 +36,18 @@ export function severityLabel(severity: number): string {
 }
 
 /** "landslide" -> "Landslide", "road_block" -> "Road block". */
-export function typeLabel(type: string): string {
-  const spaced = type.replace(/_/g, " ");
+function capitalizeWords(value: string): string {
+  const spaced = value.replace(/_/g, " ");
   return spaced.charAt(0).toUpperCase() + spaced.slice(1);
+}
+
+export function typeLabel(type: string): string {
+  return capitalizeWords(type);
+}
+
+/** "official" -> "Official", "news" -> "News", "volunteer" -> "Volunteer". */
+export function sourceTypeLabel(sourceType: string): string {
+  return capitalizeWords(sourceType);
 }
 
 const MINUTE = 60;
