@@ -44,6 +44,18 @@ export const WATER = "#4A7FBF"; // rivers
    trend surfaced at river crossings during route-check. */
 export const TREND_INFO = "#9B8CF0";
 
+/* Verdict — the app's own synthesized judgment (route-check's "No warnings
+   flagged" / "Warning signs" / "Serious hazards"), a different visual
+   category from everything above: not a hazard-severity rating (the red/
+   orange/yellow ramp stays reserved for assessed depth-class/severity), and
+   not model-trend metadata (--trend-info). A rose/magenta hue with no
+   existing claim in this palette — clearly its own identity, not adjacent
+   to hazard-critical's red or trend-info's violet. One tier ("none") is
+   rendered without this colour at all (nothing to signal), the other two
+   scale its opacity rather than shifting hue, same pattern already used for
+   the discharge-trend map layer. */
+export const VERDICT = "#E0619C";
+
 /** Maps each CSS custom property to its value. */
 export const COLOR_TOKENS: Record<string, string> = {
   "--surface-page": SURFACE_PAGE,
@@ -63,6 +75,7 @@ export const COLOR_TOKENS: Record<string, string> = {
   "--route-line": ROUTE_LINE,
   "--water": WATER,
   "--trend-info": TREND_INFO,
+  "--verdict": VERDICT,
 };
 
 /** The `:root` declaration block, injected once by the root layout. */

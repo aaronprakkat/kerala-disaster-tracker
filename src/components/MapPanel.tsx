@@ -2,10 +2,12 @@
 
 import PlaceAutocomplete, { type PlaceValue } from "@/components/PlaceAutocomplete";
 import ToggleSwitch from "@/components/ToggleSwitch";
+import VerdictCard from "@/components/VerdictCard";
 import { SEVERITY_BANDS, severityLabel, typeLabel, type Incident } from "@/lib/incidents";
 import { LAYER_REGISTRY, type LayerDefinition, type LayerId, type LayerVisibility } from "@/lib/layers";
 import { depthClassesLabel } from "@/lib/flood-hazard";
 import { RIVER_TREND_SOURCE_ATTRIBUTION, type RiverCrossingTrend } from "@/lib/river-discharge";
+import type { RouteVerdict } from "@/lib/route-verdict";
 
 export interface FilterState {
   /** Enum values currently enabled. */
@@ -16,6 +18,7 @@ export interface FilterState {
 interface RouteCheckSummary {
   distance_m: number;
   duration_s: number;
+  verdict: RouteVerdict;
   flagged_incidents: Incident[];
   flooded_crossings: {
     depth_classes: number[];
@@ -104,36 +107,55 @@ export default function MapPanel({
         {errorMessage && <p className="mt-3 text-sm text-hazard-critical">{errorMessage}</p>}
 
         {routeResult && (
-          <div className="mt-3 text-sm text-text-primary">
-            <p>Distance: {(routeResult.distance_m / 1000).toFixed(1)} km</p>
-            <p>Duration: {Math.round(routeResult.duration_s / 60)} min</p>
-            <p className="mt-1">
-              {routeResult.flagged_incidents.length === 0
-                ? "No incidents flagged near this route."
-                : `${routeResult.flagged_incidents.length} incident(s) flagged near this route.`}
+          <div className="mt-3">
+            <VerdictCard
+              tier={routeResult.verdict.tier}
+              headline={routeResult.verdict.headline}
+              detail={routeResult.verdict.detail}
+            />
+
+            <p className="mt-2 text-sm text-text-secondary">
+              {(routeResult.distance_m / 1000).toFixed(1)} km · {Math.round(routeResult.duration_s / 60)} min
             </p>
-            {routeResult.flooded_crossings && (
-              <p className="mt-1 text-hazard-critical">
-                Crosses a flood-hazard zone (depth:{" "}
-                {depthClassesLabel(routeResult.flooded_crossings.depth_classes)}) for ~
-                {(routeResult.flooded_crossings.total_crossing_meters / 1000).toFixed(1)} km.
-              </p>
-            )}
-            {routeResult.river_trends.length > 0 && (
-              <div className="mt-1">
-                {routeResult.river_trends.map((rt) => (
-                  <p
-                    key={rt.river_id}
-                    className={rt.trend ? "text-trend-info" : "text-text-secondary"}
-                  >
-                    {rt.river_name}: {rt.trend ? rt.trend.label : "no model data"}
-                  </p>
-                ))}
-                <p className="mt-0.5 text-[10px] text-text-muted">
-                  {RIVER_TREND_SOURCE_ATTRIBUTION}
+
+            <details className="group mt-2">
+              <summary className="cursor-pointer list-none text-xs font-medium tracking-wide text-text-secondary uppercase select-none hover:text-text-primary">
+                Why this verdict
+                <span className="ml-1 inline-block transition-transform duration-150 ease-in-out group-open:rotate-90">
+                  ▸
+                </span>
+              </summary>
+
+              <div className="mt-2 text-sm text-text-primary">
+                <p>
+                  {routeResult.flagged_incidents.length === 0
+                    ? "No incidents flagged near this route."
+                    : `${routeResult.flagged_incidents.length} incident(s) flagged near this route.`}
                 </p>
+                {routeResult.flooded_crossings && (
+                  <p className="mt-1 text-hazard-critical">
+                    Crosses a flood-hazard zone (depth:{" "}
+                    {depthClassesLabel(routeResult.flooded_crossings.depth_classes)}) for ~
+                    {(routeResult.flooded_crossings.total_crossing_meters / 1000).toFixed(1)} km.
+                  </p>
+                )}
+                {routeResult.river_trends.length > 0 && (
+                  <div className="mt-1">
+                    {routeResult.river_trends.map((rt) => (
+                      <p
+                        key={rt.river_id}
+                        className={rt.trend ? "text-trend-info" : "text-text-secondary"}
+                      >
+                        {rt.river_name}: {rt.trend ? rt.trend.label : "no model data"}
+                      </p>
+                    ))}
+                    <p className="mt-0.5 text-[10px] text-text-muted">
+                      {RIVER_TREND_SOURCE_ATTRIBUTION}
+                    </p>
+                  </div>
+                )}
               </div>
-            )}
+            </details>
           </div>
         )}
       </div>

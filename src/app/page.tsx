@@ -34,6 +34,7 @@ import {
   type RiverCrossingTrend,
   type MapRiverTrend,
 } from "@/lib/river-discharge";
+import type { RouteVerdict } from "@/lib/route-verdict";
 
 interface District {
   name: string;
@@ -105,6 +106,7 @@ interface RouteCheckResponse {
   route: { type: "LineString"; coordinates: [number, number][] };
   distance_m: number;
   duration_s: number;
+  verdict: RouteVerdict;
   flagged_incidents: Incident[];
   flooded_crossings: FloodedCrossings | null;
   river_trends: RiverCrossingTrend[];

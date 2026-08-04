@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import type { PoolClient } from "pg";
 import { pool } from "@/lib/db";
 import { getRiverCrossingTrends, type RiverCrossingTrend } from "@/lib/river-discharge";
+import { synthesizeRouteVerdict } from "@/lib/route-verdict";
 
 const NOMINATIM_URL = "https://nominatim.openstreetmap.org/search";
 
@@ -244,6 +245,11 @@ export async function POST(request: NextRequest) {
          incidents.type,
          incidents.severity,
          incidents.description,
+         incidents.reported_at,
+         incidents.source_type,
+         incidents.status,
+         incidents.confirmed_at,
+         incidents.source_url,
          ST_Y(incidents.location) as lat,
          ST_X(incidents.location) as lng
        from incidents
@@ -342,12 +348,19 @@ export async function POST(request: NextRequest) {
     );
     timings.river_discharge_ms = Date.now() - dischargeStart;
 
+    const verdict = synthesizeRouteVerdict({
+      flaggedIncidents: flagged.rows,
+      riverTrends,
+      floodedCrossing: floodedCrossings,
+    });
+
     console.log("[timing]", JSON.stringify(timings));
 
     return NextResponse.json({
       route: JSON.parse(geometryJson),
       distance_m: distanceM,
       duration_s: durationS,
+      verdict,
       flagged_incidents: flagged.rows,
       flooded_crossings: floodedCrossings,
       river_trends: riverTrends,
