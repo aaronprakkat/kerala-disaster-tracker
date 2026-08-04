@@ -4,6 +4,7 @@ import { useEffect, useMemo, useState } from "react";
 import Map, { Marker, Popup, Source, Layer } from "react-map-gl/maplibre";
 import "maplibre-gl/dist/maplibre-gl.css";
 import type { ExpressionSpecification } from "@maplibre/maplibre-gl-style-spec";
+import type { MapMouseEvent } from "maplibre-gl";
 import { type PlaceValue } from "@/components/PlaceAutocomplete";
 import EmergencyContacts from "@/components/EmergencyContacts";
 import {
@@ -25,6 +26,7 @@ import {
 } from "@/lib/incidents";
 import { defaultLayerVisibility, type LayerId, type LayerVisibility } from "@/lib/layers";
 import { normalizeRiverName } from "@/lib/river-names";
+import { synthesizePointCheckSummary, type PointCheckResult } from "@/lib/point-check";
 
 interface District {
   name: string;
@@ -152,6 +154,9 @@ export default function Home() {
   const [dams, setDams] = useState<Dam[]>([]);
   const [floodHazardZones, setFloodHazardZones] = useState<FloodHazardZone[]>([]);
   const [selectedDam, setSelectedDam] = useState<Dam | null>(null);
+  const [clickedPoint, setClickedPoint] = useState<{ lat: number; lng: number } | null>(null);
+  const [pointCheckResult, setPointCheckResult] = useState<PointCheckResult | null>(null);
+  const [pointCheckLoading, setPointCheckLoading] = useState(false);
   const [filters, setFilters] = useState<FilterState>({ types: [], minSeverity: 1 });
   const [layerVisibility, setLayerVisibility] = useState<LayerVisibility>(defaultLayerVisibility());
   // Opacity factor only — no separate layout-visibility state. An earlier
@@ -217,6 +222,33 @@ export default function Home() {
       .then(setFloodHazardZones)
       .catch((err) => console.error("Failed to load flood hazard zones", err));
   }, []);
+
+  async function handleMapClick(e: MapMouseEvent) {
+    // Marker onClick handlers call stopPropagation, and markers are DOM
+    // elements layered above the canvas rather than GL features, so a
+    // marker click never reaches here — this only fires for genuine clicks
+    // on empty map background.
+    const { lat, lng } = e.lngLat;
+    setSelected(null);
+    setSelectedDam(null);
+    setClickedPoint({ lat, lng });
+    setPointCheckResult(null);
+    setPointCheckLoading(true);
+
+    try {
+      const res = await fetch("/api/point-check", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ lat, lng }),
+      });
+      const data = (await res.json()) as PointCheckResult;
+      setPointCheckResult(data);
+    } catch (err) {
+      console.error("Point check failed", err);
+    } finally {
+      setPointCheckLoading(false);
+    }
+  }
 
   async function requestRoute(): Promise<RouteCheckResponse | RouteCheckErrorResponse> {
     const res = await fetch("/api/route-check", {
@@ -348,6 +380,7 @@ export default function Home() {
         initialViewState={{ longitude: 76.5, latitude: 9.9, zoom: 8 }}
         style={{ position: "absolute", inset: 0 }}
         mapStyle="https://tiles.openfreemap.org/styles/dark"
+        onClick={handleMapClick}
       >
         {districts.length > 0 && (
           <Source id="districts" type="geojson" data={districtsGeoJSON}>
@@ -478,6 +511,8 @@ export default function Home() {
                 if (!isVisible) return;
                 e.originalEvent.stopPropagation();
                 setSelected(incident);
+                setClickedPoint(null);
+                setPointCheckResult(null);
               }}
             >
               {/* Kept mounted and faded via opacity, rather than added/removed
@@ -527,6 +562,8 @@ export default function Home() {
             onClick={(e) => {
               e.originalEvent.stopPropagation();
               setSelectedDam(dam);
+              setClickedPoint(null);
+              setPointCheckResult(null);
             }}
           >
             <div
@@ -566,6 +603,29 @@ export default function Home() {
                   </span>
                 )}
               </div>
+            </div>
+          </Popup>
+        )}
+
+        {clickedPoint && (
+          <Popup
+            longitude={clickedPoint.lng}
+            latitude={clickedPoint.lat}
+            onClose={() => {
+              setClickedPoint(null);
+              setPointCheckResult(null);
+            }}
+            closeButton={true}
+            closeOnClick={false}
+            anchor="bottom"
+            className="popup-dark"
+          >
+            <div className="text-text-primary">
+              {pointCheckLoading ? (
+                <div className="text-text-secondary">Checking this location…</div>
+              ) : (
+                pointCheckResult && <div>{synthesizePointCheckSummary(pointCheckResult)}</div>
+              )}
             </div>
           </Popup>
         )}
