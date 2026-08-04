@@ -5,6 +5,7 @@ import ToggleSwitch from "@/components/ToggleSwitch";
 import { SEVERITY_BANDS, severityLabel, typeLabel, type Incident } from "@/lib/incidents";
 import { LAYER_REGISTRY, type LayerDefinition, type LayerId, type LayerVisibility } from "@/lib/layers";
 import { depthClassesLabel } from "@/lib/flood-hazard";
+import { RIVER_TREND_SOURCE_ATTRIBUTION, type RiverCrossingTrend } from "@/lib/river-discharge";
 
 export interface FilterState {
   /** Enum values currently enabled. */
@@ -20,6 +21,7 @@ interface RouteCheckSummary {
     depth_classes: number[];
     total_crossing_meters: number;
   } | null;
+  river_trends: RiverCrossingTrend[];
 }
 
 /** Hairline divider between sections — thinner than any border elsewhere. */
@@ -116,6 +118,21 @@ export default function MapPanel({
                 {depthClassesLabel(routeResult.flooded_crossings.depth_classes)}) for ~
                 {(routeResult.flooded_crossings.total_crossing_meters / 1000).toFixed(1)} km.
               </p>
+            )}
+            {routeResult.river_trends.length > 0 && (
+              <div className="mt-1">
+                {routeResult.river_trends.map((rt) => (
+                  <p
+                    key={rt.river_id}
+                    className={rt.trend ? "text-trend-info" : "text-text-secondary"}
+                  >
+                    {rt.river_name}: {rt.trend ? rt.trend.label : "no model data"}
+                  </p>
+                ))}
+                <p className="mt-0.5 text-[10px] text-text-muted">
+                  {RIVER_TREND_SOURCE_ATTRIBUTION}
+                </p>
+              </div>
             )}
           </div>
         )}

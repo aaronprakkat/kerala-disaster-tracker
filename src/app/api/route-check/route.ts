@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import type { PoolClient } from "pg";
 import { pool } from "@/lib/db";
+import { getRiverCrossingTrends, type RiverCrossingTrend } from "@/lib/river-discharge";
 
 const NOMINATIM_URL = "https://nominatim.openstreetmap.org/search";
 
@@ -309,6 +310,38 @@ export async function POST(request: NextRequest) {
           }
         : null;
 
+    // Same intersection idea as the flood-hazard crossing above, but a
+    // route crossing a river (line vs line) intersects at a point rather
+    // than an area, so there's no length/geometry to highlight — just the
+    // crossing point(s), collapsed to one representative point per river
+    // via the centroid.
+    const riverCrossingStart = Date.now();
+    const riverCrossingResult = await client.query(
+      `select
+         rivers.id,
+         rivers.name,
+         ST_X(ST_Centroid(ST_Intersection(route_cache.geometry, rivers.geometry))) as lng,
+         ST_Y(ST_Centroid(ST_Intersection(route_cache.geometry, rivers.geometry))) as lat
+       from rivers
+       join route_cache on route_cache.id = $1
+       where rivers.name is not null
+         and ST_Intersects(rivers.geometry, route_cache.geometry)`,
+      [routeCacheId]
+    );
+    timings.river_crossing_ms = Date.now() - riverCrossingStart;
+
+    const dischargeStart = Date.now();
+    const riverTrends: RiverCrossingTrend[] = await getRiverCrossingTrends(
+      client,
+      riverCrossingResult.rows.map((r) => ({
+        river_id: r.id,
+        river_name: r.name,
+        lat: r.lat,
+        lng: r.lng,
+      }))
+    );
+    timings.river_discharge_ms = Date.now() - dischargeStart;
+
     console.log("[timing]", JSON.stringify(timings));
 
     return NextResponse.json({
@@ -317,6 +350,7 @@ export async function POST(request: NextRequest) {
       duration_s: durationS,
       flagged_incidents: flagged.rows,
       flooded_crossings: floodedCrossings,
+      river_trends: riverTrends,
       cache_hit: cacheHit,
       debug_all_incident_distances: allDistances.rows,
       debug_timings: timings,

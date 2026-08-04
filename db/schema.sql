@@ -113,6 +113,28 @@ create table if not exists flood_hazard_zones (
 create index if not exists flood_hazard_zones_geometry_gix on flood_hazard_zones using gist (geometry);
 create index if not exists flood_hazard_zones_depth_class_idx on flood_hazard_zones (depth_class);
 
+-- Cached Open-Meteo GloFAS river discharge trend, one row per river per
+-- calendar day. Fetched at most once daily (see src/lib/river-discharge.ts)
+-- so a route-check never calls Open-Meteo directly. discharge/min/max are
+-- today's reading (min/max are the ensemble spread, used for the
+-- uncertainty tier); baseline_discharge is the trailing 7-day mean of the
+-- days before today, computed from the same API response.
+create table if not exists river_discharge_cache (
+    id                  uuid primary key default gen_random_uuid(),
+    river_id            uuid not null references rivers(id) on delete cascade,
+    query_date          date not null,
+    query_lat           double precision not null,
+    query_lng           double precision not null,
+    discharge           double precision not null,
+    discharge_min       double precision not null,
+    discharge_max       double precision not null,
+    baseline_discharge  double precision not null,
+    fetched_at          timestamptz not null default now()
+);
+
+create unique index if not exists river_discharge_cache_river_date_idx
+    on river_discharge_cache (river_id, query_date);
+
 -- Keep updated_at fresh on row changes.
 create or replace function set_updated_at()
 returns trigger as $$

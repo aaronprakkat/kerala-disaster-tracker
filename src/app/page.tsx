@@ -14,6 +14,7 @@ import {
   HAZARD_WATCH,
   HAZARD_CALM,
   WATER,
+  TREND_INFO,
 } from "@/lib/color-values";
 import MapPanel, { type FilterState } from "@/components/MapPanel";
 import IncidentPin from "@/components/IncidentPin";
@@ -28,6 +29,7 @@ import {
 import { defaultLayerVisibility, type LayerId, type LayerVisibility } from "@/lib/layers";
 import { normalizeRiverName } from "@/lib/river-names";
 import { synthesizePointCheckSummary, type PointCheckResult } from "@/lib/point-check";
+import { RIVER_TREND_SOURCE_ATTRIBUTION, type RiverCrossingTrend } from "@/lib/river-discharge";
 
 interface District {
   name: string;
@@ -101,6 +103,7 @@ interface RouteCheckResponse {
   duration_s: number;
   flagged_incidents: Incident[];
   flooded_crossings: FloodedCrossings | null;
+  river_trends: RiverCrossingTrend[];
 }
 
 interface RouteCheckErrorResponse {
@@ -158,6 +161,7 @@ export default function Home() {
   const [clickedPoint, setClickedPoint] = useState<{ lat: number; lng: number } | null>(null);
   const [pointCheckResult, setPointCheckResult] = useState<PointCheckResult | null>(null);
   const [pointCheckLoading, setPointCheckLoading] = useState(false);
+  const [selectedRiverTrend, setSelectedRiverTrend] = useState<RiverCrossingTrend | null>(null);
   const [filters, setFilters] = useState<FilterState>({ types: [], minSeverity: 1 });
   const [layerVisibility, setLayerVisibility] = useState<LayerVisibility>(defaultLayerVisibility());
   // Opacity factor only — no separate layout-visibility state. An earlier
@@ -232,6 +236,7 @@ export default function Home() {
     const { lat, lng } = e.lngLat;
     setSelected(null);
     setSelectedDam(null);
+    setSelectedRiverTrend(null);
     setClickedPoint({ lat, lng });
     setPointCheckResult(null);
     setPointCheckLoading(true);
@@ -266,6 +271,7 @@ export default function Home() {
     setLoading(true);
     setErrorMessage(null);
     setRouteResult(null);
+    setSelectedRiverTrend(null);
 
     let attempt = 0;
     while (attempt <= RETRY_ATTEMPTS) {
@@ -514,6 +520,7 @@ export default function Home() {
                 setSelected(incident);
                 setClickedPoint(null);
                 setPointCheckResult(null);
+                setSelectedRiverTrend(null);
               }}
             >
               {/* Kept mounted and faded via opacity, rather than added/removed
@@ -588,6 +595,7 @@ export default function Home() {
               setSelectedDam(dam);
               setClickedPoint(null);
               setPointCheckResult(null);
+              setSelectedRiverTrend(null);
             }}
           >
             <div
@@ -650,6 +658,62 @@ export default function Home() {
               ) : (
                 pointCheckResult && <div>{synthesizePointCheckSummary(pointCheckResult)}</div>
               )}
+            </div>
+          </Popup>
+        )}
+
+        {routeResult?.river_trends.map((rt) => (
+          <Marker
+            key={rt.river_id}
+            longitude={rt.lng}
+            latitude={rt.lat}
+            anchor="center"
+            onClick={(e) => {
+              e.originalEvent.stopPropagation();
+              setSelectedRiverTrend(rt);
+              setSelected(null);
+              setSelectedDam(null);
+              setClickedPoint(null);
+              setPointCheckResult(null);
+            }}
+          >
+            <div
+              className="h-3 w-3 rounded-full border-2 border-white"
+              style={{ backgroundColor: TREND_INFO }}
+            />
+          </Marker>
+        ))}
+
+        {selectedRiverTrend && (
+          <Popup
+            longitude={selectedRiverTrend.lng}
+            latitude={selectedRiverTrend.lat}
+            onClose={() => setSelectedRiverTrend(null)}
+            closeButton={true}
+            closeOnClick={false}
+            anchor="bottom"
+            className="popup-dark"
+          >
+            <div className="text-text-primary">
+              <div className="font-medium">{selectedRiverTrend.river_name}</div>
+              {selectedRiverTrend.trend ? (
+                <>
+                  <div className="text-trend-info">{selectedRiverTrend.trend.label}</div>
+                  <div className="text-text-secondary">
+                    Discharge: {selectedRiverTrend.discharge?.toFixed(1)} m³/s (baseline{" "}
+                    {selectedRiverTrend.baseline?.toFixed(1)} m³/s)
+                  </div>
+                  <div className="text-text-secondary">
+                    Ensemble range: {selectedRiverTrend.discharge_min?.toFixed(1)}–
+                    {selectedRiverTrend.discharge_max?.toFixed(1)} m³/s
+                  </div>
+                </>
+              ) : (
+                <div className="text-text-secondary">No model data available for this crossing.</div>
+              )}
+              <div className="mt-1 text-[10px] text-text-muted">
+                {RIVER_TREND_SOURCE_ATTRIBUTION}
+              </div>
             </div>
           </Popup>
         )}

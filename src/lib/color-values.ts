@@ -37,6 +37,13 @@ export const ROUTE_LINE = "#2DD4BF"; // checked route + flagged incidents
    neutral --border-strong used for plain UI chrome/dividers. */
 export const WATER = "#4A7FBF"; // rivers
 
+/* Informational — model-derived metadata (confidence, provenance, trend),
+   deliberately a different hue from everything above: not a hazard signal
+   (must never imply severity the way the hazard ramp does), not water
+   geometry, not the route/emphasis neutrals. Used for the GloFAS discharge
+   trend surfaced at river crossings during route-check. */
+export const TREND_INFO = "#9B8CF0";
+
 /** Maps each CSS custom property to its value. */
 export const COLOR_TOKENS: Record<string, string> = {
   "--surface-page": SURFACE_PAGE,
@@ -55,6 +62,7 @@ export const COLOR_TOKENS: Record<string, string> = {
   "--hazard-calm": HAZARD_CALM,
   "--route-line": ROUTE_LINE,
   "--water": WATER,
+  "--trend-info": TREND_INFO,
 };
 
 /** The `:root` declaration block, injected once by the root layout. */
