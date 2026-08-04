@@ -29,7 +29,11 @@ import {
 import { defaultLayerVisibility, type LayerId, type LayerVisibility } from "@/lib/layers";
 import { normalizeRiverName } from "@/lib/river-names";
 import { synthesizePointCheckSummary, type PointCheckResult } from "@/lib/point-check";
-import { RIVER_TREND_SOURCE_ATTRIBUTION, type RiverCrossingTrend } from "@/lib/river-discharge";
+import {
+  RIVER_TREND_SOURCE_ATTRIBUTION,
+  type RiverCrossingTrend,
+  type MapRiverTrend,
+} from "@/lib/river-discharge";
 
 interface District {
   name: string;
@@ -116,6 +120,16 @@ const RETRY_ATTEMPTS = 1;
 const DISTRICT_FILL_OPACITY = 0.18;
 const DISTRICT_OUTLINE_OPACITY = 0.7;
 const RIVER_LINE_OPACITY = 0.8;
+// A no-data river in the trend layer renders at RIVER_LINE_OPACITY too —
+// pixel-identical to the plain rivers layer above, never a distinct
+// "unknown" style. Rising/falling rivers scale between the floor (barely a
+// tint, right at their own baseline) and ceiling (clearly visible, at or
+// past the already-locked 1.2x threshold) via computeTrendIntensity's 0-1
+// output. Volatile rivers ignore this scale entirely — fixed at the
+// ceiling regardless of intensity, since the point is you can't trust the
+// ratio driving that scale in the first place.
+const RIVER_TREND_OPACITY_FLOOR = 0.25;
+const RIVER_TREND_OPACITY_CEILING = 0.9;
 // Matches the district shading's restraint, not the flatter flood-plain
 // binary layer — this has graded severity worth showing through the
 // combination of colour (per depth_class) and this shared opacity.
@@ -155,6 +169,7 @@ export default function Home() {
   const [availableTypes, setAvailableTypes] = useState<string[]>([]);
   const [districts, setDistricts] = useState<District[]>([]);
   const [rivers, setRivers] = useState<River[]>([]);
+  const [riverTrends, setRiverTrends] = useState<MapRiverTrend[]>([]);
   const [dams, setDams] = useState<Dam[]>([]);
   const [floodHazardZones, setFloodHazardZones] = useState<FloodHazardZone[]>([]);
   const [selectedDam, setSelectedDam] = useState<Dam | null>(null);
@@ -213,6 +228,14 @@ export default function Home() {
       .then((res) => res.json())
       .then(setRivers)
       .catch((err) => console.error("Failed to load rivers", err));
+
+    // Cache-only — reads whatever the scheduled cron last wrote, never
+    // calls Open-Meteo itself. Rivers absent here (never cached, or too
+    // stale) render as plain water in riverTrendGeoJSON below, not omitted.
+    fetch("/api/river-trends")
+      .then((res) => res.json())
+      .then(setRiverTrends)
+      .catch((err) => console.error("Failed to load river discharge trends", err));
 
     fetch("/api/dams")
       .then((res) => res.json())
@@ -330,6 +353,42 @@ export default function Home() {
     [rivers]
   );
 
+  // Only the 117 named rivers participate — unnamed segments have no
+  // discharge query point and stay out of scope, same as the crossing
+  // feature's own `where name is not null` filter. A river missing from
+  // riverTrends (never cached, or older than the 2-day ceiling already
+  // applied server-side) renders exactly like the plain rivers layer:
+  // --water, RIVER_LINE_OPACITY, solid — never a distinct "unknown" style.
+  const riverTrendGeoJSON = useMemo((): GeoJSON.FeatureCollection => {
+    // `Map` at module scope is react-map-gl's default-exported component,
+    // not the global constructor — a plain object keyed by id sidesteps
+    // the collision instead of fighting it.
+    const trendByRiverId: Record<string, MapRiverTrend> = Object.fromEntries(
+      riverTrends.map((t) => [t.river_id, t])
+    );
+    return {
+      type: "FeatureCollection",
+      features: rivers
+        .filter((r) => r.name)
+        .map((r) => {
+          const entry = trendByRiverId[r.id];
+          const isVolatile = entry?.trend.uncertaintyTier === "wide";
+          const lineColor = entry ? TREND_INFO : WATER;
+          const lineOpacity = !entry
+            ? RIVER_LINE_OPACITY
+            : isVolatile
+              ? RIVER_TREND_OPACITY_CEILING
+              : RIVER_TREND_OPACITY_FLOOR +
+                entry.intensity * (RIVER_TREND_OPACITY_CEILING - RIVER_TREND_OPACITY_FLOOR);
+          return {
+            type: "Feature" as const,
+            properties: { lineColor, lineOpacity, isVolatile },
+            geometry: r.geometry,
+          };
+        }),
+    };
+  }, [rivers, riverTrends]);
+
   const floodHazardGeoJSON = useMemo(
     (): GeoJSON.FeatureCollection => ({
       type: "FeatureCollection",
@@ -436,11 +495,11 @@ export default function Home() {
 
         {rivers.length > 0 && (
           <Source id="rivers" type="geojson" data={riversGeoJSON}>
-            {/* Informational geography only — no water-level data behind it
-                yet, so this uses the muted, desaturated --water token rather
-                than a hazard colour. Distinct enough from the base map's own
-                road lines to read as rivers, but still subordinate to the
-                hazard markers and route line, which stay the visual focus. */}
+            {/* Plain geography, independent of the discharge-trend layer
+                below — this toggle and that one can be on separately.
+                Distinct enough from the base map's own road lines to read
+                as rivers, but still subordinate to the hazard markers and
+                route line, which stay the visual focus. */}
             <Layer
               id="river-line"
               type="line"
@@ -448,6 +507,40 @@ export default function Home() {
                 "line-color": WATER,
                 "line-width": 2,
                 "line-opacity": RIVER_LINE_OPACITY * layerOpacityFactor.rivers,
+                "line-opacity-transition": { duration: LAYER_FADE_MS },
+              }}
+            />
+          </Source>
+        )}
+
+        {riverTrendGeoJSON.features.length > 0 && (
+          <Source id="river-trend" type="geojson" data={riverTrendGeoJSON}>
+            {/* Same discharge-trend signal already shown at route-check
+                crossings, rendered ambiently for every named river. One hue
+                only (--trend-info) — a hazard colour here would misread as
+                an assessed hazard rather than model metadata. Two layers
+                because line-dasharray isn't data-driven in MapLibre, same
+                reason district-fill/district-outline are split. */}
+            <Layer
+              id="river-trend-solid"
+              type="line"
+              filter={["!=", ["get", "isVolatile"], true]}
+              paint={{
+                "line-color": ["get", "lineColor"],
+                "line-width": 2,
+                "line-opacity": ["*", ["get", "lineOpacity"], layerOpacityFactor.riverDischargeTrend],
+                "line-opacity-transition": { duration: LAYER_FADE_MS },
+              }}
+            />
+            <Layer
+              id="river-trend-volatile"
+              type="line"
+              filter={["==", ["get", "isVolatile"], true]}
+              paint={{
+                "line-color": TREND_INFO,
+                "line-width": 2,
+                "line-opacity": ["*", ["get", "lineOpacity"], layerOpacityFactor.riverDischargeTrend],
+                "line-dasharray": [2, 2],
                 "line-opacity-transition": { duration: LAYER_FADE_MS },
               }}
             />

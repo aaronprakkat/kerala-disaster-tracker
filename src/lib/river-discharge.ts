@@ -101,6 +101,20 @@ export function computeRiverTrend(sample: {
   return { direction, ratio, uncertaintyTier, spreadRatio, label };
 }
 
+/**
+ * 0-1 paint intensity for the ambient map layer, anchored to the same
+ * RISING_RATIO threshold that already classifies direction — not a new
+ * boundary. 0 exactly at baseline, ramps to 1 right at the threshold that
+ * already flips a river's label at a crossing, flat beyond it (no invented
+ * precision past what the locked classification actually validated).
+ */
+export function computeTrendIntensity(ratio: number): number {
+  if (ratio <= 0) return 1;
+  const distance = Math.abs(Math.log(ratio));
+  const anchor = Math.abs(Math.log(RISING_RATIO));
+  return Math.min(distance / anchor, 1);
+}
+
 interface OpenMeteoDailySample {
   discharge: number;
   min: number;
@@ -108,19 +122,45 @@ interface OpenMeteoDailySample {
   baseline: number;
 }
 
-async function fetchOpenMeteoDischarge(lat: number, lng: number): Promise<OpenMeteoDailySample | null> {
-  const url =
-    `${OPEN_METEO_FLOOD_URL}?latitude=${lat}&longitude=${lng}` +
-    `&daily=river_discharge,river_discharge_min,river_discharge_max` +
-    `&past_days=${BASELINE_WINDOW_DAYS}&forecast_days=1`;
+interface OpenMeteoDaily {
+  river_discharge?: (number | null)[];
+  river_discharge_min?: (number | null)[];
+  river_discharge_max?: (number | null)[];
+}
 
-  let json: {
-    daily?: {
-      river_discharge?: (number | null)[];
-      river_discharge_min?: (number | null)[];
-      river_discharge_max?: (number | null)[];
-    };
-  };
+const OPEN_METEO_DAILY_PARAMS =
+  `daily=river_discharge,river_discharge_min,river_discharge_max` +
+  `&past_days=${BASELINE_WINDOW_DAYS}&forecast_days=1`;
+
+/**
+ * Shared by both the single-point (on-demand, crossing) and batched
+ * (scheduled, ambient-layer) fetches — same `past_days`/`forecast_days`
+ * request shape either way, so this parses identically regardless of which
+ * one produced it.
+ */
+function parseDailySample(daily: OpenMeteoDaily | undefined): OpenMeteoDailySample | null {
+  const series = daily?.river_discharge;
+  if (!series || series.length !== BASELINE_WINDOW_DAYS + 1) return null;
+
+  // past_days days come first, then today as the single forecast_days=1
+  // entry — confirmed against the live API, not assumed.
+  const todayIndex = series.length - 1;
+  const discharge = series[todayIndex];
+  const min = daily?.river_discharge_min?.[todayIndex] ?? discharge;
+  const max = daily?.river_discharge_max?.[todayIndex] ?? discharge;
+  if (discharge == null || min == null || max == null || Number.isNaN(discharge)) return null;
+
+  const baselineWindow = series.slice(0, todayIndex).filter((v): v is number => v != null && !Number.isNaN(v));
+  if (baselineWindow.length === 0) return null;
+  const baseline = baselineWindow.reduce((sum, v) => sum + v, 0) / baselineWindow.length;
+
+  return { discharge, min, max, baseline };
+}
+
+async function fetchOpenMeteoDischarge(lat: number, lng: number): Promise<OpenMeteoDailySample | null> {
+  const url = `${OPEN_METEO_FLOOD_URL}?latitude=${lat}&longitude=${lng}&${OPEN_METEO_DAILY_PARAMS}`;
+
+  let json: { daily?: OpenMeteoDaily };
   try {
     const res = await fetch(url, { signal: AbortSignal.timeout(OPEN_METEO_TIMEOUT_MS) });
     if (!res.ok) return null;
@@ -129,22 +169,36 @@ async function fetchOpenMeteoDischarge(lat: number, lng: number): Promise<OpenMe
     return null;
   }
 
-  const series = json.daily?.river_discharge;
-  if (!series || series.length !== BASELINE_WINDOW_DAYS + 1) return null;
+  return parseDailySample(json.daily);
+}
 
-  // past_days days come first, then today as the single forecast_days=1
-  // entry — confirmed against the live API, not assumed.
-  const todayIndex = series.length - 1;
-  const discharge = series[todayIndex];
-  const min = json.daily?.river_discharge_min?.[todayIndex] ?? discharge;
-  const max = json.daily?.river_discharge_max?.[todayIndex] ?? discharge;
-  if (discharge == null || min == null || max == null || Number.isNaN(discharge)) return null;
+/**
+ * One Open-Meteo call for every point at once — verified against all 117
+ * named rivers during scoping: 1 request, ~1.5s, zero nulls. Intended for
+ * the scheduled cron refresh, not per-request use; the crossing feature
+ * keeps using the single-point fetch above since a route only ever crosses
+ * a handful of rivers on demand.
+ */
+async function fetchOpenMeteoDischargeBatch(
+  points: { lat: number; lng: number }[]
+): Promise<(OpenMeteoDailySample | null)[]> {
+  if (points.length === 0) return [];
 
-  const baselineWindow = series.slice(0, todayIndex).filter((v): v is number => v != null && !Number.isNaN(v));
-  if (baselineWindow.length === 0) return null;
-  const baseline = baselineWindow.reduce((sum, v) => sum + v, 0) / baselineWindow.length;
+  const lats = points.map((p) => p.lat).join(",");
+  const lngs = points.map((p) => p.lng).join(",");
+  const url = `${OPEN_METEO_FLOOD_URL}?latitude=${lats}&longitude=${lngs}&${OPEN_METEO_DAILY_PARAMS}`;
 
-  return { discharge, min, max, baseline };
+  let json: { daily?: OpenMeteoDaily }[];
+  try {
+    const res = await fetch(url, { signal: AbortSignal.timeout(OPEN_METEO_TIMEOUT_MS * 2) });
+    if (!res.ok) return points.map(() => null);
+    json = await res.json();
+  } catch {
+    return points.map(() => null);
+  }
+
+  if (!Array.isArray(json) || json.length !== points.length) return points.map(() => null);
+  return json.map((entry) => parseDailySample(entry.daily));
 }
 
 /**
@@ -217,4 +271,114 @@ export async function getRiverCrossingTrends(
       };
     })
   );
+}
+
+export interface RefreshableRiver {
+  id: string;
+  name: string | null;
+  lat: number;
+  lng: number;
+}
+
+/**
+ * Scheduled refresh (see db/refresh-river-discharge.ts and the GitHub
+ * Actions workflow that runs it) — one batched Open-Meteo call for every
+ * named river, then upserted into the same river_discharge_cache table the
+ * crossing feature reads. Unlike the crossing feature's cache-or-fetch
+ * (`on conflict do nothing`, since a same-day cache hit is already
+ * correct), this always overwrites on conflict and bumps fetched_at to
+ * now() — the point of this run IS to refresh, and the ambient layer's
+ * 2-day staleness ceiling (getMapRiverTrends) depends on fetched_at
+ * actually reflecting the last confirmed reading, not the first one.
+ */
+export async function refreshAllRiverDischarge(
+  client: { query: PoolClient["query"] },
+  rivers: RefreshableRiver[]
+): Promise<{ updated: number; noData: number }> {
+  const today = new Date().toISOString().slice(0, 10);
+  const samples = await fetchOpenMeteoDischargeBatch(rivers.map((r) => ({ lat: r.lat, lng: r.lng })));
+
+  let updated = 0;
+  let noData = 0;
+
+  for (let i = 0; i < rivers.length; i++) {
+    const river = rivers[i];
+    const sample = samples[i];
+    if (!sample) {
+      noData++;
+      continue;
+    }
+
+    await client.query(
+      `insert into river_discharge_cache
+         (river_id, query_date, query_lat, query_lng, discharge, discharge_min, discharge_max, baseline_discharge, fetched_at)
+       values ($1, $2, $3, $4, $5, $6, $7, $8, now())
+       on conflict (river_id, query_date) do update set
+         query_lat = excluded.query_lat,
+         query_lng = excluded.query_lng,
+         discharge = excluded.discharge,
+         discharge_min = excluded.discharge_min,
+         discharge_max = excluded.discharge_max,
+         baseline_discharge = excluded.baseline_discharge,
+         fetched_at = now()`,
+      [river.id, today, river.lat, river.lng, sample.discharge, sample.min, sample.max, sample.baseline]
+    );
+    updated++;
+  }
+
+  return { updated, noData };
+}
+
+// A single failed cron run shouldn't blank the whole ambient layer, but a
+// cron that's been silently dead for a week shouldn't keep showing
+// week-old readings as if they were current either — see the 60-day
+// GitHub Actions auto-disable note in the workflow file for the failure
+// mode this is actually guarding against.
+const MAX_TREND_AGE_DAYS = 2;
+
+export interface MapRiverTrend {
+  river_id: string;
+  trend: RiverTrend;
+  intensity: number;
+  fetched_at: string;
+}
+
+/**
+ * Cache-only read for the ambient map layer — never calls Open-Meteo.
+ * Returns the most recent reading per named river, but only if it's within
+ * MAX_TREND_AGE_DAYS; older or missing rows are simply absent from the
+ * result, and callers must treat absence as "no model data" (the same
+ * plain --water treatment already used today), never as calm/safe.
+ */
+export async function getMapRiverTrends(client: PoolClient): Promise<MapRiverTrend[]> {
+  const { rows } = await client.query(
+    `select distinct on (dc.river_id)
+       dc.river_id,
+       dc.discharge,
+       dc.discharge_min,
+       dc.discharge_max,
+       dc.baseline_discharge,
+       dc.fetched_at
+     from river_discharge_cache dc
+     join rivers r on r.id = dc.river_id
+     where r.name is not null
+       and dc.fetched_at >= now() - ($1 * interval '1 day')
+     order by dc.river_id, dc.query_date desc, dc.fetched_at desc`,
+    [MAX_TREND_AGE_DAYS]
+  );
+
+  return rows.map((row): MapRiverTrend => {
+    const sample = {
+      discharge: row.discharge,
+      discharge_min: row.discharge_min,
+      discharge_max: row.discharge_max,
+      baseline: row.baseline_discharge,
+    };
+    return {
+      river_id: row.river_id,
+      trend: computeRiverTrend(sample),
+      intensity: computeTrendIntensity(sample.baseline > 0 ? sample.discharge / sample.baseline : 1),
+      fetched_at: row.fetched_at,
+    };
+  });
 }

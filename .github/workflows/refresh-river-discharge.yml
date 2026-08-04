@@ -1,0 +1,33 @@
+# Daily refresh of the ambient river discharge trend layer's cache.
+# Runs db/refresh-river-discharge.ts — see that file for what it does.
+#
+# KNOWN RISK, READ BEFORE ASSUMING THE CODE BROKE: GitHub automatically
+# disables a scheduled workflow after 60 days with no commits to this
+# repository — a platform-level behavior, not something this file
+# controls. If the river discharge trend layer on the live map starts
+# showing every river as "no model data", check Actions -> this workflow
+# -> whether it's disabled before debugging the ingestion code. Any commit
+# to the repo re-arms the 60-day clock; there is no way to exempt a
+# schedule from this permanently, only to keep the repo from going 60 days
+# without a commit, or to re-enable it manually when it happens.
+name: Refresh river discharge cache
+
+on:
+  schedule:
+    # 03:17 UTC daily — an off-the-hour time so this doesn't stack with
+    # every other cron job hitting :00 across the internet.
+    - cron: "17 3 * * *"
+  workflow_dispatch: {}
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - run: npm ci
+      - run: npx tsx db/refresh-river-discharge.ts
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}

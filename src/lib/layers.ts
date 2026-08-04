@@ -18,6 +18,15 @@ export const LAYER_REGISTRY = {
   // Off by default: new and unverified — the user opts in rather than
   // having it appear unannounced on top of everything else.
   rivers: { label: "Rivers", defaultVisible: false },
+  // Independent of the plain "rivers" toggle above — this one colors the
+  // 117 named rivers by their own discharge trend; the 218 unnamed
+  // segments stay out of scope and only ever show via the plain layer.
+  riverDischargeTrend: {
+    label: "River discharge trend",
+    defaultVisible: false,
+    caption:
+      "GloFAS model via Open-Meteo — modeled discharge trend relative to each river's own recent baseline, not a measured gauge reading.",
+  },
   dams: { label: "Dams", defaultVisible: false },
   floodHazard: {
     label: "Flood hazard (JRC, 100-yr)",
