@@ -39,6 +39,7 @@
   --color-route-line: var(--route-line);
   --color-water: var(--water);
   --color-trend-info: var(--trend-info);
+  --color-trend-info-critical: var(--trend-info-critical);
   --color-verdict: var(--verdict);
 
   --color-background: var(--background);

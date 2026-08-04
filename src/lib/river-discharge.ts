@@ -23,6 +23,15 @@ const FALLING_RATIO = 1 / RISING_RATIO;
 const UNCERTAINTY_TIGHT_MAX = 1.3;
 const UNCERTAINTY_MODERATE_MAX = 3;
 
+// Second, higher threshold on top of RISING_RATIO for the ambient map's
+// ("normal"|"rising"|"critical") 3-state model — grounded the same way as
+// every other threshold here: pulled the live ratio distribution across all
+// 117 rivers during the Aug 2026 event (107 rising, ratios up to 2.53,
+// median 1.59) and set the cut where the distribution actually thins out —
+// 2.0x baseline was the top ~5 of 107 rising rivers that day, all at
+// moderate/tight confidence (none wide), not the median case.
+const CRITICAL_RATIO = 2.0;
+
 export const RIVER_TREND_SOURCE_ATTRIBUTION =
   "GloFAS model via Open-Meteo — modeled discharge trend, not a measured gauge reading.";
 
@@ -99,6 +108,24 @@ export function computeRiverTrend(sample: {
   }
 
   return { direction, ratio, uncertaintyTier, spreadRatio, label };
+}
+
+export type RiseState = "normal" | "rising" | "critical";
+
+/**
+ * The 3-state model the ambient map layer animates on. Deliberately does
+ * NOT fold in uncertaintyTier as a fourth "extra critical" case — confidence
+ * stays its own axis (rendered as solid-vs-dashed, unchanged). A "wide"
+ * reading always comes back "normal" here regardless of ratio: motion is a
+ * stronger claim than a static tint, and animating an unreliable number
+ * would visually overstate exactly the reading we've already said not to
+ * trust. Only a river we're both confident in AND see genuinely elevated
+ * gets flagged for motion.
+ */
+export function computeRiseState(trend: RiverTrend): RiseState {
+  if (trend.uncertaintyTier === "wide") return "normal";
+  if (trend.direction !== "rising") return "normal";
+  return trend.ratio >= CRITICAL_RATIO ? "critical" : "rising";
 }
 
 /**

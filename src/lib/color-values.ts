@@ -44,6 +44,14 @@ export const WATER = "#4A7FBF"; // rivers
    trend surfaced at river crossings during route-check. */
 export const TREND_INFO = "#9B8CF0";
 
+/* A second, more saturated shade in the SAME violet family as --trend-info,
+   for the ambient map's "critical" river-rise state — deliberately not a
+   hue shift into the hazard ramp (this is still modeled, unconfirmed data,
+   see the note above), just a stronger version of the same "this is model
+   metadata" signal for the small subset of rivers that are both confidently
+   read AND genuinely far above their own baseline. */
+export const TREND_INFO_CRITICAL = "#7B4FE0";
+
 /* Verdict — the app's own synthesized judgment (route-check's "No warnings
    flagged" / "Warning signs" / "Serious hazards"), a different visual
    category from everything above: not a hazard-severity rating (the red/
@@ -75,6 +83,7 @@ export const COLOR_TOKENS: Record<string, string> = {
   "--route-line": ROUTE_LINE,
   "--water": WATER,
   "--trend-info": TREND_INFO,
+  "--trend-info-critical": TREND_INFO_CRITICAL,
   "--verdict": VERDICT,
 };
 
