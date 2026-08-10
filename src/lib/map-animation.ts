@@ -65,17 +65,13 @@ export function useAnimationLoop(
 }
 
 /** Sine wave between `min` and `max` with the given period — used for the
- * flood-hazard-zone opacity pulse. */
+ * ambient river-rise/critical line-opacity pulse. The flood-hazard-zone
+ * "elevated" layer used to pulse too, but that treatment was demoted to a
+ * static one (see page.tsx's flood-hazard-active layers) since animating a
+ * static-susceptibility model made it read as a live event; this function
+ * no longer has a flood-zone caller. */
 export function pulseValue(elapsedMs: number, periodMs: number, min: number, max: number): number {
   const phase = (elapsedMs % periodMs) / periodMs;
   const wave = (Math.sin(phase * Math.PI * 2 - Math.PI / 2) + 1) / 2; // 0-1, starts at min
   return min + wave * (max - min);
-}
-
-/** Linear 0-1 ramp over `durationMs`, for fading a feature in/out around the
- * moment its `active`-type state flips, clamped at both ends. */
-export function rampProgress(msSinceChange: number, durationMs: number): number {
-  if (msSinceChange <= 0) return 0;
-  if (msSinceChange >= durationMs) return 1;
-  return msSinceChange / durationMs;
 }

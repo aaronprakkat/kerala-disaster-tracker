@@ -14,7 +14,6 @@ export interface LayerDefinition {
 }
 
 export const LAYER_REGISTRY = {
-  districtAlerts: { label: "District alerts", defaultVisible: true },
   // Off by default: new and unverified — the user opts in rather than
   // having it appear unannounced on top of everything else.
   rivers: { label: "Rivers", defaultVisible: false },

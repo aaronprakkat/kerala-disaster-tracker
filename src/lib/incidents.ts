@@ -50,6 +50,18 @@ export function sourceTypeLabel(sourceType: string): string {
   return capitalizeWords(sourceType);
 }
 
+/**
+ * True only for a source_url worth rendering as a clickable citation.
+ * db/seed.ts's demo incidents all carry literal https://example.com/news/...
+ * placeholders — never a real source, so they must never render as if they
+ * were one. Checked in one place so a second render site can't drift out of
+ * sync with this rule later.
+ */
+export function hasRealSourceUrl(sourceUrl: string | null | undefined): boolean {
+  if (!sourceUrl) return false;
+  return !/example\.com/i.test(sourceUrl);
+}
+
 const MINUTE = 60;
 const HOUR = MINUTE * 60;
 const DAY = HOUR * 24;

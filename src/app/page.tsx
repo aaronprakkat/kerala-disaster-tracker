@@ -16,23 +16,24 @@ import {
   HAZARD_CRITICAL,
   HAZARD_SEVERE,
   HAZARD_WATCH,
-  HAZARD_CALM,
+  EMPHASIS_FILL,
   WATER,
   TREND_INFO,
   TREND_INFO_CRITICAL,
 } from "@/lib/color-values";
-import MapPanel, { type FilterState } from "@/components/MapPanel";
+import MapPanel, { type FilterState, type PanelMode } from "@/components/MapPanel";
 import IncidentPin from "@/components/IncidentPin";
 import DamMarker from "@/components/DamMarker";
 import {
   type Incident,
+  hasRealSourceUrl,
   relativeTime,
   severityLabel,
   sourceTypeLabel,
   typeLabel,
 } from "@/lib/incidents";
 import { defaultLayerVisibility, type LayerId, type LayerVisibility } from "@/lib/layers";
-import { normalizeRiverName } from "@/lib/river-names";
+import { normalizeRiverName, titleCase } from "@/lib/river-names";
 import { synthesizePointCheckSummary, type PointCheckResult } from "@/lib/point-check";
 import {
   RIVER_TREND_SOURCE_ATTRIBUTION,
@@ -41,14 +42,26 @@ import {
   type MapRiverTrend,
   type RiseState,
 } from "@/lib/river-discharge";
-import { depthClassLabel, animatedFloodSeverity } from "@/lib/flood-hazard";
-import { useAnimationLoop, pulseValue, rampProgress } from "@/lib/map-animation";
+import { depthClassLabel } from "@/lib/flood-hazard";
+import { useAnimationLoop, pulseValue } from "@/lib/map-animation";
 import type { RouteVerdict } from "@/lib/route-verdict";
 
+// All 14 Kerala districts, for the coverage panel — see /api/districts for
+// the three states this can carry per district (boundary present, gauge-only,
+// or no data at all) and DistrictCoverageData in CoveragePanel.tsx for the
+// full field-level contract, which this mirrors. current_alert_level is no
+// longer surfaced here: the district-alert map layer that used it was
+// removed this session as unreliable seeded data presented as if it were a
+// live signal; the districts table/column itself is untouched, and
+// src/lib/point-check.ts still reads it directly for the separate
+// click-a-point tool.
 interface District {
   name: string;
-  current_alert_level: string;
-  boundary: GeoJSON.Geometry;
+  boundary: GeoJSON.Geometry | null;
+  incident_count: number | null;
+  river_count: number | null;
+  gauge_count: number;
+  dam_count: number | null;
 }
 
 interface River {
@@ -75,21 +88,6 @@ interface FloodHazardZone {
   // table itself has no live dimension at all (see /api/flood-hazard-zones).
   active: boolean;
 }
-
-// alert_level enum values -> the hazard token for that level.
-const ALERT_LEVEL_COLOR_EXPRESSION: ExpressionSpecification = [
-  "match",
-  ["get", "current_alert_level"],
-  "red",
-  HAZARD_CRITICAL,
-  "orange",
-  HAZARD_SEVERE,
-  "yellow",
-  HAZARD_WATCH,
-  "green",
-  HAZARD_CALM,
-  HAZARD_CALM,
-];
 
 // depth_class 1 = <1m, 2 = 1-3m; 3 and 4 (3-10m, >=10m) share a colour —
 // class 4 is known to include modelling/DEM artifacts (per the source
@@ -131,8 +129,11 @@ interface RouteCheckErrorResponse {
 
 const RETRY_ATTEMPTS = 1;
 
-const DISTRICT_FILL_OPACITY = 0.18;
-const DISTRICT_OUTLINE_OPACITY = 0.7;
+// Hover-highlight for the coverage panel's district list — a focus state,
+// not a severity signal, so this deliberately uses the neutral interactive
+// token rather than anything from the hazard ramp.
+const DISTRICT_HIGHLIGHT_FILL_OPACITY = 0.12;
+const DISTRICT_HIGHLIGHT_OUTLINE_OPACITY = 0.9;
 const RIVER_LINE_OPACITY = 0.8;
 // A no-data river in the trend layer renders at RIVER_LINE_OPACITY too —
 // pixel-identical to the plain rivers layer above, never a distinct
@@ -186,19 +187,17 @@ const RIVER_PULSE_MAX_OPACITY = 0.9;
 const RIVER_PULSE_PERIOD_MS = 1400;
 const RIVER_PULSE_CRITICAL_PERIOD_MS = RIVER_PULSE_PERIOD_MS / 2;
 
-// Flood-hazard-zone active pulse: shared opacity range and per-severity
-// period, both exactly as specified. The 300ms fade is driven by ONE
-// shared "when did the active set last change" timestamp rather than
-// per-zone timers — correct because floodHazardZones is fetched once per
-// page load with no live re-fetch inside a session today, so every zone's
-// active flag can only ever change in lockstep, at the same moment, from
-// the same fetch. If a live-refresh is added later this simplification is
-// exactly what would need revisiting.
-const FLOOD_PULSE_MIN_OPACITY = 0.15;
-const FLOOD_PULSE_MAX_OPACITY = 0.4;
-const FLOOD_PULSE_PERIOD_1TO3M_MS = 1800;
-const FLOOD_PULSE_PERIOD_3MPLUS_MS = 900;
-const FLOOD_ACTIVE_FADE_MS = 300;
+// Flood-hazard-zone "elevated" treatment: a static, non-animated fill +
+// outline, not a pulse. This used to breathe in/out like the river-critical
+// layer, which made a static 100-year hazard model (two stacked models
+// agreeing with each other, not an observation) read as the most visually
+// urgent thing on the map — demoted deliberately. Fixed, modest opacities;
+// no animation loop, no fade-ramp tracking, just MapLibre's own
+// -transition on each paint property for a one-time smooth appear/disappear
+// when the underlying data changes (same LAYER_FADE_MS every other layer
+// already uses, not a bespoke duration).
+const FLOOD_ACTIVE_FILL_OPACITY = 0.3;
+const FLOOD_ACTIVE_OUTLINE_OPACITY = 0.9;
 
 // Both animation loops below throttle their setPaintProperty calls to this
 // interval rather than every rAF frame (~16ms) — a slow multi-second sine
@@ -227,13 +226,20 @@ function initialOpacityFactors(): Record<LayerId, number> {
 }
 
 export default function Home() {
+  const [mode, setMode] = useState<PanelMode>("trip");
   const [incidents, setIncidents] = useState<Incident[]>([]);
   const [availableTypes, setAvailableTypes] = useState<string[]>([]);
   const [districts, setDistricts] = useState<District[]>([]);
+  // Name of the district row currently hovered in the coverage panel, or
+  // null. Driving a single shared highlight layer by name (rather than a
+  // separate source per hover) means hovering one of the 12 districts with
+  // no real boundary just matches nothing — no error, no highlight, exactly
+  // the honest "nothing to show" behaviour wanted here.
+  const [hoveredDistrictName, setHoveredDistrictName] = useState<string | null>(null);
   const [rivers, setRivers] = useState<River[]>([]);
-  const [riverTrends, setRiverTrends] = useState<MapRiverTrend[]>([]);
+  const [ambientRiverTrends, setAmbientRiverTrends] = useState<MapRiverTrend[]>([]);
   const [dams, setDams] = useState<Dam[]>([]);
-  const [floodHazardZones, setFloodHazardZones] = useState<FloodHazardZone[]>([]);
+  const [ambientFloodHazardZones, setAmbientFloodHazardZones] = useState<FloodHazardZone[]>([]);
   const [selectedDam, setSelectedDam] = useState<Dam | null>(null);
   const [clickedPoint, setClickedPoint] = useState<{ lat: number; lng: number } | null>(null);
   const [pointCheckResult, setPointCheckResult] = useState<PointCheckResult | null>(null);
@@ -302,10 +308,10 @@ export default function Home() {
 
     // Cache-only — reads whatever the scheduled cron last wrote, never
     // calls Open-Meteo itself. Rivers absent here (never cached, or too
-    // stale) render as plain water in riverTrendGeoJSON below, not omitted.
+    // stale) render as plain water in ambientRiverTrendGeoJSON below, not omitted.
     fetch("/api/river-trends")
       .then((res) => res.json())
-      .then(setRiverTrends)
+      .then(setAmbientRiverTrends)
       .catch((err) => console.error("Failed to load river discharge trends", err));
 
     fetch("/api/dams")
@@ -318,7 +324,7 @@ export default function Home() {
     // live feed.
     fetch("/api/flood-hazard-zones")
       .then((res) => res.json())
-      .then(setFloodHazardZones)
+      .then(setAmbientFloodHazardZones)
       .catch((err) => console.error("Failed to load flood hazard zones", err));
   }, []);
 
@@ -331,29 +337,24 @@ export default function Home() {
     const { lat, lng } = e.lngLat;
 
     // Read depth_class straight off the clicked feature's own properties
-    // rather than looking it up by id in floodHazardZones — a GeoJSON
+    // rather than looking it up by id in ambientFloodHazardZones — a GeoJSON
     // source's feature.id has to survive MapLibre's internal geojson-vt
     // tiling, which only preserves *numeric* ids; our zones use string UUIDs
     // (Postgres `id`), so feature.id here is geojson-vt's own auto-generated
     // integer, not the UUID, and never matches. Found by logging e.features
     // directly: the layer hit-test worked every time, but the old
-    // `floodHazardZones.find((z) => z.id === floodZoneFeature.id)` always
+    // `ambientFloodHazardZones.find((z) => z.id === floodZoneFeature.id)` always
     // returned undefined and silently fell through to point-check instead of
     // ever showing the zone popup. Properties (which we already put
     // depth_class on for the layer's own filter/paint) don't have this
     // problem, and it's all the popup actually renders.
     //
-    // The layer's own filter only matches on severity, not `active` — kept
-    // that way deliberately (see the fade-out comment above) so a zone that
-    // transitions active->inactive can still fade out via its opacity
-    // instead of vanishing when the filter suddenly excludes it. That means
-    // this layer is still GL-interactive for zones that are currently
-    // invisible (opacity faded to 0) or never became active at all, so the
-    // click handler itself is what enforces "only an *active* zone opens
-    // this popup" — checked explicitly below.
-    const floodZoneFeature = e.features?.find(
-      (f) => f.layer?.id === "flood-hazard-active-1to3m" || f.layer?.id === "flood-hazard-active-3mplus"
-    );
+    // flood-hazard-active-fill's own `filter` now matches active===true
+    // directly (no separate fade-out-while-still-interactive trick needed
+    // now that the layer is static, not pulsing) — so `isActive` here is
+    // realistically always true whenever this feature is found at all, but
+    // it's kept as an explicit check rather than assumed.
+    const floodZoneFeature = e.features?.find((f) => f.layer?.id === "flood-hazard-active-fill");
     if (floodZoneFeature != null) {
       const depthClass = floodZoneFeature.properties?.depth_class;
       const isActive = floodZoneFeature.properties?.active === true;
@@ -442,16 +443,25 @@ export default function Home() {
 
   const flaggedIds = new Set(routeResult?.flagged_incidents.map((i) => i.id) ?? []);
 
+  // Most districts have no real boundary now (gauge-only or no-data state,
+  // see /api/districts) — only ones with a real polygon can appear here;
+  // there's nothing to draw for the rest, and GeoJSON has no concept of a
+  // null-geometry feature.
+  const districtsWithBoundary = useMemo(
+    () => districts.filter((d): d is District & { boundary: GeoJSON.Geometry } => d.boundary != null),
+    [districts]
+  );
+
   const districtsGeoJSON = useMemo(
     (): GeoJSON.FeatureCollection => ({
       type: "FeatureCollection",
-      features: districts.map((d) => ({
+      features: districtsWithBoundary.map((d) => ({
         type: "Feature",
-        properties: { current_alert_level: d.current_alert_level },
+        properties: { name: d.name },
         geometry: d.boundary,
       })),
     }),
-    [districts]
+    [districtsWithBoundary]
   );
 
   const riversGeoJSON = useMemo(
@@ -469,15 +479,15 @@ export default function Home() {
   // Only the 117 named rivers participate — unnamed segments have no
   // discharge query point and stay out of scope, same as the crossing
   // feature's own `where name is not null` filter. A river missing from
-  // riverTrends (never cached, or older than the 2-day ceiling already
+  // ambientRiverTrends (never cached, or older than the 2-day ceiling already
   // applied server-side) renders exactly like the plain rivers layer:
   // --water, RIVER_LINE_OPACITY, solid — never a distinct "unknown" style.
-  const riverTrendGeoJSON = useMemo((): GeoJSON.FeatureCollection => {
+  const ambientRiverTrendGeoJSON = useMemo((): GeoJSON.FeatureCollection => {
     // `Map` at module scope is react-map-gl's default-exported component,
     // not the global constructor — a plain object keyed by id sidesteps
     // the collision instead of fighting it.
     const trendByRiverId: Record<string, MapRiverTrend> = Object.fromEntries(
-      riverTrends.map((t) => [t.river_id, t])
+      ambientRiverTrends.map((t) => [t.river_id, t])
     );
     return {
       type: "FeatureCollection",
@@ -503,54 +513,39 @@ export default function Home() {
           };
         }),
     };
-  }, [rivers, riverTrends]);
+  }, [rivers, ambientRiverTrends]);
 
   const floodHazardGeoJSON = useMemo(
     (): GeoJSON.FeatureCollection => ({
       type: "FeatureCollection",
-      features: floodHazardZones.map((z) => ({
+      features: ambientFloodHazardZones.map((z) => ({
         type: "Feature",
         id: z.id,
         properties: {
           depth_class: z.depth_class,
           active: z.active,
-          severity: animatedFloodSeverity(z.depth_class),
         },
         geometry: z.geometry,
       })),
     }),
-    [floodHazardZones]
+    [ambientFloodHazardZones]
   );
 
-  // Marks the moment the *set* of active zone ids last changed, so the
-  // animation loop below can fade zones in/out over FLOOD_ACTIVE_FADE_MS
-  // instead of popping. One shared timestamp, not per-zone — see the
-  // FLOOD_ACTIVE_FADE_MS comment for why that's correct given how this data
-  // actually updates (once per page load, all zones in lockstep).
-  const activeZoneIdsKeyRef = useRef<string>("");
-  const activeSetChangedAtRef = useRef<number>(0);
-  useEffect(() => {
-    const key = floodHazardZones
-      .filter((z) => z.active)
-      .map((z) => z.id)
-      .sort()
-      .join(",");
-    if (key !== activeZoneIdsKeyRef.current) {
-      activeZoneIdsKeyRef.current = key;
-      activeSetChangedAtRef.current = performance.now();
-    }
-  }, [floodHazardZones]);
-
-  // Both loops write paint properties directly via the raw maplibre-gl
-  // instance (mapRef.current.getMap()), bypassing React entirely for these
+  // Writes paint properties directly via the raw maplibre-gl instance
+  // (mapRef.current.getMap()), bypassing React entirely for these
   // high-frequency updates — one setPaintProperty call per tier per tick,
-  // never per-feature, so JS-call cost doesn't scale with how many rivers/
-  // zones are currently elevated (that part of the plan held up). The
-  // ANIMATION_THROTTLE_MS argument is what brings the GL-side cost down
-  // too — see the frame-timing numbers in that constant's comment.
-  // useAnimationLoop itself pauses on tab-backgrounding; gating `enabled` on
-  // the layer's own toggle here means a layer nobody has turned on never
-  // runs its loop at all.
+  // never per-feature. The ANIMATION_THROTTLE_MS argument is what brings
+  // the GL-side cost down too — see the frame-timing numbers in that
+  // constant's comment. useAnimationLoop itself pauses on
+  // tab-backgrounding; gating `enabled` on the layer's own toggle here
+  // means a layer nobody has turned on never runs its loop at all.
+  //
+  // The flood-hazard-zone "elevated" layer used to have a second loop here
+  // too, pulsing its opacity the same way — removed along with its
+  // fade-ramp ref-tracking above this comment. That layer is now static
+  // (see flood-hazard-active-fill/-outline below), driven entirely by
+  // MapLibre's own declarative paint + -transition, no imperative loop
+  // needed for a treatment that doesn't animate.
   useAnimationLoop(
     (elapsedMs) => {
       const map = mapRef.current?.getMap();
@@ -573,50 +568,6 @@ export default function Home() {
       }
     },
     layerVisibility.riverDischargeTrend,
-    ANIMATION_THROTTLE_MS
-  );
-
-  useAnimationLoop(
-    (elapsedMs) => {
-      const map = mapRef.current?.getMap();
-      if (!map) return;
-      const fadeRamp = rampProgress(
-        performance.now() - activeSetChangedAtRef.current,
-        FLOOD_ACTIVE_FADE_MS
-      );
-      const pulse1to3m = pulseValue(
-        elapsedMs,
-        FLOOD_PULSE_PERIOD_1TO3M_MS,
-        FLOOD_PULSE_MIN_OPACITY,
-        FLOOD_PULSE_MAX_OPACITY
-      );
-      const pulse3mPlus = pulseValue(
-        elapsedMs,
-        FLOOD_PULSE_PERIOD_3MPLUS_MS,
-        FLOOD_PULSE_MIN_OPACITY,
-        FLOOD_PULSE_MAX_OPACITY
-      );
-      // ["case", active, fadeRamp, 1-fadeRamp] handles both directions with
-      // the one shared timestamp: a zone that's active fades 0->1 in the
-      // FLOOD_ACTIVE_FADE_MS after the active set last changed (then holds
-      // at the full pulse once fully ramped in); a zone that just stopped
-      // being active fades 1->0 the same way.
-      try {
-        map.setPaintProperty("flood-hazard-active-1to3m", "fill-opacity", [
-          "*",
-          ["case", ["get", "active"], fadeRamp, 1 - fadeRamp],
-          pulse1to3m,
-        ]);
-        map.setPaintProperty("flood-hazard-active-3mplus", "fill-opacity", [
-          "*",
-          ["case", ["get", "active"], fadeRamp, 1 - fadeRamp],
-          pulse3mPlus,
-        ]);
-      } catch {
-        // Not mounted yet — next tick retries.
-      }
-    },
-    layerVisibility.floodHazard,
     ANIMATION_THROTTLE_MS
   );
 
@@ -644,6 +595,8 @@ export default function Home() {
   return (
     <div className="relative flex-1 h-screen">
       <MapPanel
+        mode={mode}
+        onModeChange={setMode}
         origin={origin}
         onOriginChange={setOrigin}
         destination={destination}
@@ -659,6 +612,8 @@ export default function Home() {
         totalCount={incidents.length}
         layerVisibility={layerVisibility}
         onLayerVisibilityChange={handleLayerVisibilityChange}
+        districts={districts}
+        onDistrictHover={setHoveredDistrictName}
       />
 
       <Map
@@ -667,37 +622,51 @@ export default function Home() {
         style={{ position: "absolute", inset: 0 }}
         mapStyle="https://tiles.openfreemap.org/styles/dark"
         onClick={handleMapClick}
-        interactiveLayerIds={["flood-hazard-active-1to3m", "flood-hazard-active-3mplus"]}
+        interactiveLayerIds={["flood-hazard-active-fill"]}
       >
-        {districts.length > 0 && (
+        {districtsWithBoundary.length > 0 && (
           <Source id="districts" type="geojson" data={districtsGeoJSON}>
-            {/* Ambient background context — kept low-opacity and added before
-                the route layer so it never competes with the route line or
-                the incident pins (which, as DOM markers, are always above
-                the canvas regardless of GL layer order). */}
+            {/* Hover highlight for the coverage panel's district list, not an
+                always-on layer — both paint properties are opacity-only,
+                driven by a case expression rather than a `filter`, so a
+                hover change has something to fade from/to (see the
+                layout.visibility comment above for why that distinction
+                matters for animating at all). Always mounted for every
+                district feature; hovering a district with no boundary here
+                just means the expression never matches anything. */}
             <Layer
-              id="district-fill"
+              id="district-highlight-fill"
               type="fill"
               paint={{
-                "fill-color": ALERT_LEVEL_COLOR_EXPRESSION,
-                "fill-opacity": DISTRICT_FILL_OPACITY * layerOpacityFactor.districtAlerts,
+                "fill-color": EMPHASIS_FILL,
+                "fill-opacity": [
+                  "case",
+                  ["==", ["get", "name"], hoveredDistrictName ?? ""],
+                  DISTRICT_HIGHLIGHT_FILL_OPACITY,
+                  0,
+                ],
                 "fill-opacity-transition": { duration: LAYER_FADE_MS },
               }}
             />
             <Layer
-              id="district-outline"
+              id="district-highlight-outline"
               type="line"
               paint={{
-                "line-color": ALERT_LEVEL_COLOR_EXPRESSION,
-                "line-width": 1,
-                "line-opacity": DISTRICT_OUTLINE_OPACITY * layerOpacityFactor.districtAlerts,
+                "line-color": EMPHASIS_FILL,
+                "line-width": 2,
+                "line-opacity": [
+                  "case",
+                  ["==", ["get", "name"], hoveredDistrictName ?? ""],
+                  DISTRICT_HIGHLIGHT_OUTLINE_OPACITY,
+                  0,
+                ],
                 "line-opacity-transition": { duration: LAYER_FADE_MS },
               }}
             />
           </Source>
         )}
 
-        {floodHazardZones.length > 0 && (
+        {ambientFloodHazardZones.length > 0 && (
           <Source id="flood-hazard" type="geojson" data={floodHazardGeoJSON}>
             {/* JRC/Copernicus GloFAS 100-yr flood hazard. Graded severity by
                 depth_class, so opacity matches the district shading's
@@ -712,30 +681,39 @@ export default function Home() {
               }}
             />
             {/* "active" is derived (see /api/flood-hazard-zones), not a
-                property of the hazard map itself — so this pulse uses the
-                same trend-info family as the river layer, never the hazard
-                ramp above: what's changing is "a modeled river condition is
-                drawing attention here right now", not the zone's own
-                assessed depth classification. Colour AND pulse speed both
-                scale with the zone's own depth band, per spec. Opacity is
-                written imperatively by the animation loop above — the
-                literal here is just the pre-mount fallback. */}
+                property of the hazard map itself — so this uses the same
+                trend-info-critical hue as the river-critical layer, never
+                the hazard ramp above: what's changing is "a modeled river
+                condition is drawing attention here right now", not the
+                zone's own assessed depth classification. Static and fixed
+                on purpose — this used to pulse the same way the river layer
+                still does, but a static 100-year hazard map intersected
+                with a model estimate is two stacked models agreeing with
+                each other, not an observation, and animating it made it
+                read as the most visually urgent thing on the map. Fill +
+                outline together (the base flood-hazard-fill layer above has
+                no outline of its own), so an elevated zone is distinguishable
+                at a glance without needing motion to draw the eye. */}
             <Layer
-              id="flood-hazard-active-1to3m"
+              id="flood-hazard-active-fill"
               type="fill"
-              filter={["all", ["==", ["get", "severity"], "1-3m"]]}
+              filter={["==", ["get", "active"], true]}
               paint={{
-                "fill-color": TREND_INFO,
-                "fill-opacity": 0,
+                "fill-color": TREND_INFO_CRITICAL,
+                "fill-opacity": FLOOD_ACTIVE_FILL_OPACITY,
+                "fill-opacity-transition": { duration: LAYER_FADE_MS },
               }}
             />
             <Layer
-              id="flood-hazard-active-3mplus"
-              type="fill"
-              filter={["all", ["==", ["get", "severity"], "3m+"]]}
+              id="flood-hazard-active-outline"
+              type="line"
+              filter={["==", ["get", "active"], true]}
               paint={{
-                "fill-color": TREND_INFO_CRITICAL,
-                "fill-opacity": 0,
+                "line-color": TREND_INFO_CRITICAL,
+                "line-width": 2,
+                "line-dasharray": [2, 2],
+                "line-opacity": FLOOD_ACTIVE_OUTLINE_OPACITY,
+                "line-opacity-transition": { duration: LAYER_FADE_MS },
               }}
             />
           </Source>
@@ -761,8 +739,8 @@ export default function Home() {
           </Source>
         )}
 
-        {riverTrendGeoJSON.features.length > 0 && (
-          <Source id="river-trend" type="geojson" data={riverTrendGeoJSON}>
+        {ambientRiverTrendGeoJSON.features.length > 0 && (
+          <Source id="river-trend" type="geojson" data={ambientRiverTrendGeoJSON}>
             {/* Same discharge-trend signal already shown at route-check
                 crossings, rendered ambiently for every named river. One hue
                 only (--trend-info) — a hazard colour here would misread as
@@ -937,18 +915,18 @@ export default function Home() {
               )}
               <div className="mt-1 text-text-secondary">
                 Source: {sourceTypeLabel(selectedVisible.source_type)}
-                {selectedVisible.source_url && (
-                  <>
-                    {" — "}
-                    <a
-                      href={selectedVisible.source_url}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="underline hover:text-text-primary"
-                    >
-                      view source
-                    </a>
-                  </>
+                {" — "}
+                {hasRealSourceUrl(selectedVisible.source_url) ? (
+                  <a
+                    href={selectedVisible.source_url as string}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="underline hover:text-text-primary"
+                  >
+                    view source
+                  </a>
+                ) : (
+                  "Source not linked"
                 )}
               </div>
               <div className="text-text-secondary">
@@ -1006,8 +984,11 @@ export default function Home() {
                 Seeded demo data — not a live KSEB feed
               </div>
               <div className="mt-1">
+                {/* linkedRiver is only ever found via rivers.find((r) => r.name && ...),
+                    so name is guaranteed non-null here — same as the source_url
+                    cast above, TS just can't narrow it through .find(). */}
                 {linkedRiver ? (
-                  <>Linked river: {linkedRiver.name}</>
+                  <>Linked river: {titleCase(linkedRiver.name as string)}</>
                 ) : (
                   <span className="text-hazard-critical">
                     No matching river found for &quot;{selectedDam.linked_river_name}&quot;
@@ -1075,7 +1056,7 @@ export default function Home() {
             className="popup-dark"
           >
             <div className="text-text-primary">
-              <div className="font-medium">{selectedRiverTrend.river_name}</div>
+              <div className="font-medium">{titleCase(selectedRiverTrend.river_name)}</div>
               {selectedRiverTrend.trend ? (
                 <>
                   <div className="text-trend-info">{selectedRiverTrend.trend.label}</div>
@@ -1118,13 +1099,15 @@ export default function Home() {
                 Depth: {depthClassLabel(selectedFloodZone.zone.depth_class)}
               </div>
               <div className="mt-1 text-text-secondary">
-                Elevated now — a nearby river is currently classified rising or critical.
+                A nearby river is currently modelled well above its normal level. This area has
+                not been confirmed as flooded — this is a static flood-risk map, not a live
+                report.
               </div>
               <div className="mt-1 text-[10px] text-text-muted">
                 JRC/Copernicus Global Flood Hazard Map, 100-year return period. Classes represent
-                modeled water depth, not an official risk rating. &quot;Elevated&quot; is derived
-                from GloFAS river-trend data via Open-Meteo, not a measured or confirmed flood
-                event.
+                modeled water depth, not an official risk rating. The highlighted outline is
+                derived from GloFAS river-trend data via Open-Meteo, not a measured or confirmed
+                flood event.
               </div>
             </div>
           </Popup>
