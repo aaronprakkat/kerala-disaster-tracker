@@ -1,0 +1,31 @@
+# Hourly refresh of live CWC gauge readings (water level + rainfall).
+# Runs db/fetch-cwc-gauge-readings.ts — see that file for what it does.
+#
+# Matches the source's own update cadence (hourly) rather than over-polling.
+#
+# KNOWN RISK, READ BEFORE ASSUMING THE CODE BROKE: GitHub automatically
+# disables a scheduled workflow after 60 days with no commits to this
+# repository — a platform-level behavior, not something this file
+# controls. Any commit to the repo re-arms the 60-day clock; there is no
+# way to exempt a schedule from this permanently, only to keep the repo
+# from going 60 days without a commit, or to re-enable it manually when it
+# happens. See the same note in refresh-river-discharge.yml.
+name: Refresh CWC gauge readings
+
+on:
+  schedule:
+    - cron: "0 * * * *"
+  workflow_dispatch: {}
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - run: npm ci
+      - run: npx tsx db/fetch-cwc-gauge-readings.ts
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}

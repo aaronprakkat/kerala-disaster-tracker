@@ -135,6 +135,44 @@ create table if not exists river_discharge_cache (
 create unique index if not exists river_discharge_cache_river_date_idx
     on river_discharge_cache (river_id, query_date);
 
+-- Live CWC (Central Water Commission) river gauge network, via
+-- ffs.india-water.gov.in — measured readings from physical gauges, not a
+-- hydrological model. Kept as its own higher-trust category rather than
+-- merged into river_discharge_cache (that table is GloFAS model output).
+-- Seeded once via db/seed-cwc-stations.ts; WL/DL/HFL come from the API's
+-- flood-forecast-static endpoint, not the layer-station endpoint, which
+-- only carries name/location/relation IDs.
+create table if not exists cwc_gauge_stations (
+    station_code          text primary key,
+    river_name            text,
+    station_name          text not null,
+    district              text,
+    basin                 text,
+    latitude               double precision not null,
+    longitude              double precision not null,
+    warning_level           double precision,
+    danger_level            double precision,
+    highest_flood_level     double precision,
+    hfl_date                date,
+    metadata_fetched_at     timestamptz not null default now()
+);
+
+-- One row per station per reading. reading_time is the gauge's own
+-- dataTime from the API (when the measurement was taken), not our fetch
+-- time — fetched_at tracks that separately so re-fetching the same
+-- already-seen reading is a harmless no-op via the unique index below.
+create table if not exists cwc_gauge_readings (
+    id            uuid primary key default gen_random_uuid(),
+    station_code  text not null references cwc_gauge_stations(station_code) on delete cascade,
+    reading_time  timestamptz not null,
+    water_level   double precision,
+    rainfall_mm   double precision,
+    fetched_at    timestamptz not null default now()
+);
+
+create unique index if not exists cwc_gauge_readings_station_time_idx
+    on cwc_gauge_readings (station_code, reading_time);
+
 -- Keep updated_at fresh on row changes.
 create or replace function set_updated_at()
 returns trigger as $$
