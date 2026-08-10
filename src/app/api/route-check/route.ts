@@ -2,6 +2,8 @@ import { NextRequest, NextResponse } from "next/server";
 import type { PoolClient } from "pg";
 import { pool } from "@/lib/db";
 import { getRiverCrossingTrends, type RiverCrossingTrend } from "@/lib/river-discharge";
+import { getGaugeCrossings, type GaugeCrossing } from "@/lib/cwc-gauge";
+import { getRouteCoverage, type RouteCoverage } from "@/lib/coverage";
 import { synthesizeRouteVerdict } from "@/lib/route-verdict";
 
 const NOMINATIM_URL = "https://nominatim.openstreetmap.org/search";
@@ -148,10 +150,16 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  // Temporary instrumentation — per-step wall-clock time, returned in the
-  // response as debug_timings (same pattern as debug_all_incident_distances)
-  // rather than just console.log, so exact numbers are readable straight
-  // off the response instead of grepped out of server logs.
+  // Dev-only instrumentation — per-step wall-clock time (debug_timings) and
+  // every incident's distance to the route (debug_all_incident_distances,
+  // computed further down) are both still worth having locally (which step
+  // is slow, why an incident did/didn't get flagged), so this stays
+  // computed unconditionally — it's cheap at this project's current data
+  // scale — but is stripped from the response body entirely outside dev,
+  // per isDev below. Real numbers readable straight off the response
+  // instead of grepped out of server logs, without shipping that in
+  // production.
+  const isDev = process.env.NODE_ENV !== "production";
   const timings: Record<string, number> = {};
 
   const connectStart = Date.now();
@@ -348,10 +356,28 @@ export async function POST(request: NextRequest) {
     );
     timings.river_discharge_ms = Date.now() - dischargeStart;
 
+    const gaugeStart = Date.now();
+    const gaugeCrossings: GaugeCrossing[] = await getGaugeCrossings(
+      client,
+      riverCrossingResult.rows.map((r) => ({
+        river_id: r.id,
+        river_name: r.name,
+        lat: r.lat,
+        lng: r.lng,
+      }))
+    );
+    timings.gauge_crossing_ms = Date.now() - gaugeStart;
+
+    const coverageStart = Date.now();
+    const coverage: RouteCoverage = await getRouteCoverage(client, JSON.parse(geometryJson));
+    timings.coverage_ms = Date.now() - coverageStart;
+
     const verdict = synthesizeRouteVerdict({
       flaggedIncidents: flagged.rows,
       riverTrends,
       floodedCrossing: floodedCrossings,
+      gaugeCrossings,
+      coverage,
     });
 
     console.log("[timing]", JSON.stringify(timings));
@@ -364,9 +390,10 @@ export async function POST(request: NextRequest) {
       flagged_incidents: flagged.rows,
       flooded_crossings: floodedCrossings,
       river_trends: riverTrends,
+      gauge_crossings: gaugeCrossings,
+      coverage,
       cache_hit: cacheHit,
-      debug_all_incident_distances: allDistances.rows,
-      debug_timings: timings,
+      ...(isDev ? { debug_all_incident_distances: allDistances.rows, debug_timings: timings } : {}),
     });
   } finally {
     client.release();
