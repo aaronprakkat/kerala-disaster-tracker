@@ -42,7 +42,7 @@ export async function POST(request: NextRequest) {
   const [districtRows, floodRows, incidentRows, riverRows] = await Promise.all([
     timedQuery(
       "district",
-      `select name, current_alert_level
+      `select name
        from districts
        where boundary is not null and ST_Contains(boundary, ${point})
        limit 1`,
